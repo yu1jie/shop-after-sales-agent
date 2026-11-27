@@ -1,0 +1,122 @@
+"""图状态与工具入参的 Schema 定义。
+
+原则：
+    1. 状态字段全部可序列化，保证能落盘回放；
+    2. 工具参数一律 Pydantic 校验，不让脏参数进业务层；
+    3. 枚举集中在这里，避免散落在各节点。
+"""
+from __future__ import annotations
+
+from typing import Literal, TypedDict
+
+from pydantic import BaseModel, Field
+
+Intent = Literal[
+    "return_policy", "return_eligibility", "logistics", "order_status",
+    "product_attr", "invoice", "promo", "address_change",
+    "refund_dispute", "complaint", "sensitive", "other",
+]
+
+RiskLevel = Literal["L0", "L1", "L2", "L3"]
+
+INTENTS: list[str] = [
+    "return_policy", "return_eligibility", "logistics", "order_status",
+    "product_attr", "invoice", "promo", "address_change",
+    "refund_dispute", "complaint", "sensitive", "other",
+]
+
+# 意图 → 检索时的 doc_type 过滤，减少跨域噪声
+INTENT_DOC_FILTER: dict[str, list[str] | None] = {
+    "return_policy": ["policy", "platform_rule"],
+    "return_eligibility": ["policy", "platform_rule", "faq"],
+    "logistics": ["policy", "faq"],
+    "order_status": ["faq"],
+    "product_attr": ["product", "faq"],
+    "invoice": ["policy", "faq"],
+    "promo": ["policy", "faq"],
+    "address_change": ["policy", "faq"],
+    "refund_dispute": ["policy", "faq"],
+    "complaint": ["policy", "faq"],
+    "sensitive": None,
+    "other": None,
+}
+
+
+class State(TypedDict, total=False):
+    # 会话
+    session_id: str
+    user_id: str
+    raw_input: str
+    normalized: str
+    history_summary: str
+    turn_count: int
+    active_sku: str | None
+
+    # 理解
+    intent: str
+    risk_level: RiskLevel
+    needs_order: bool
+    multi_hop: bool
+    identity_verified: bool
+    order_ctx: dict | None
+
+    # 检索
+    sub_queries: list[str]
+    retrieved: list[dict]
+    reranked: list[dict]
+
+    # 生成
+    agent_trace: list[dict]
+    draft_answer: str
+    citations: list[str]
+    confidence: float
+    confidence_parts: dict
+
+    # 决策
+    gate_decision: Literal["pass", "low", "block"]
+    handoff_reason: str | None
+    final_answer: str
+    ticket_id: str | None
+
+    # 可观测
+    latency_ms: int
+    token_cost: float
+    model_used: str
+
+
+# ---------------- 工具入参 ----------------
+
+class KBSearchArgs(BaseModel):
+    query: str = Field(min_length=2, max_length=100)
+    category: Literal["policy", "product", "faq", "platform_rule"] | None = None
+    top_k: int = Field(default=5, ge=1, le=10)
+
+
+class GetOrderArgs(BaseModel):
+    order_no: str = Field(pattern=r"^[A-Z]{2}\d{8}\d{4}$")
+    phone_tail: str = Field(pattern=r"^\d{4}$")
+
+
+class GetLogisticsArgs(BaseModel):
+    order_no: str = Field(pattern=r"^[A-Z]{2}\d{8}\d{4}$")
+
+
+class CheckReturnEligibilityArgs(BaseModel):
+    order_no: str = Field(pattern=r"^[A-Z]{2}\d{8}\d{4}$")
+    reason: Literal["no_reason", "quality", "wrong_item", "damaged"]
+    category: Literal["apparel", "shoes", "food", "appliance", "other"] | None = None
+    received_days: int | None = Field(default=None, ge=0, le=365)
+
+
+class CreateTicketArgs(BaseModel):
+    order_no: str | None = None
+    issue_type: str = Field(min_length=2, max_length=30)
+    summary: str = Field(min_length=2, max_length=200)
+    priority: Literal["P0", "P1", "P2"] = "P2"
+
+
+class HandoffArgs(BaseModel):
+    reason: str = Field(min_length=2, max_length=100)
+    summary: str = Field(min_length=2, max_length=200)
+    priority: Literal["P0", "P1", "P2"] = "P1"
+    order_no: str | None = None

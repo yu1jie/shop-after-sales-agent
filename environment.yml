@@ -1,0 +1,21 @@
+name: shop-agent
+channels:
+  - conda-forge
+dependencies:
+  # 3.11：jieba / rank-bm25 / langgraph 生态最稳；3.13 下 jieba 会刷 SyntaxWarning，
+  # 后续接 torch + sentence-transformers 时轮子支持也不完整
+  - python=3.11
+  - pip
+  - pip:
+      - fastapi>=0.110
+      - uvicorn[standard]>=0.27
+      - pydantic>=2.6
+      - jieba>=0.42.1
+      - rank-bm25>=0.2.2
+      - openai>=1.30
+      - langgraph>=0.2.0
+
+# 第 1 周接向量检索时，再按需追加（体积大，先不装）：
+#   - sentence-transformers>=2.7      # bge-m3 / bge-reranker
+#   - psycopg[binary]>=3.1            # pgvector
+#   - pgvector>=0.2.5

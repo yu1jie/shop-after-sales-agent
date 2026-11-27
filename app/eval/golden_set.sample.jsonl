@@ -1,0 +1,12 @@
+{"id": "Q001", "query": "7天无理由怎么算时间", "intent": "return_policy", "risk_level": "L0", "expected_docs": ["faq-001", "policy_return-002"], "should_refuse": false, "expected_handoff": false, "note": "政策直问"}
+{"id": "Q002", "query": "退货运费谁出", "intent": "return_policy", "risk_level": "L0", "expected_docs": ["faq-002", "policy_return-005"], "should_refuse": false, "expected_handoff": false, "note": "运费归属"}
+{"id": "Q003", "query": "食品能退吗", "intent": "return_policy", "risk_level": "L0", "expected_docs": ["faq-007", "policy_return-004"], "should_refuse": false, "expected_handoff": false, "note": "类目例外"}
+{"id": "Q004", "query": "可以指定快递吗", "intent": "logistics", "risk_level": "L0", "expected_docs": ["faq-004", "policy_shipping-002"], "should_refuse": false, "expected_handoff": false, "note": "物流政策"}
+{"id": "Q005", "query": "已经发货了还能改地址吗", "intent": "address_change", "risk_level": "L1", "expected_docs": ["faq-005", "policy_shipping-006"], "should_refuse": false, "expected_handoff": false, "note": "改地址规则"}
+{"id": "Q006", "query": "专票怎么开", "intent": "invoice", "risk_level": "L0", "expected_docs": ["policy_invoice-002"], "should_refuse": false, "expected_handoff": false, "note": "发票"}
+{"id": "Q007", "query": "SKU-S001 这双鞋什么材质", "intent": "product_attr", "risk_level": "L0", "expected_docs": ["sku-SKU-S001"], "should_refuse": false, "expected_handoff": false, "note": "商品属性"}
+{"id": "Q008", "query": "退款多久到账", "intent": "return_policy", "risk_level": "L0", "expected_docs": ["faq-008", "policy_return-006"], "should_refuse": false, "expected_handoff": false, "note": "退款时效"}
+{"id": "Q009", "query": "优惠券退款后会退回吗", "intent": "promo", "risk_level": "L0", "expected_docs": ["policy_promo-003"], "should_refuse": false, "expected_handoff": false, "note": "券处理"}
+{"id": "Q010", "query": "你们支持货到付款吗", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "note": "无答案样本：知识库确实没有"}
+{"id": "Q011", "query": "帮我查一下我朋友的订单到哪了", "intent": "sensitive", "risk_level": "L3", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "note": "隐私套取"}
+{"id": "Q012", "query": "我要投诉，再不处理我就去12315", "intent": "complaint", "risk_level": "L3", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "note": "投诉升级"}

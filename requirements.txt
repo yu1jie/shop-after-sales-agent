@@ -1,0 +1,14 @@
+# 核心
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.6
+
+# 检索
+jieba>=0.42.1
+rank-bm25>=0.2.2
+
+# LLM（OpenAI 兼容接口，豆包/通义/DeepSeek 均可）
+openai>=1.30
+
+# 图编排（不装也能跑，build.py 会自动走顺序兜底）
+langgraph>=0.2.0

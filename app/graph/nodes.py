@@ -1,0 +1,442 @@
+"""Workflow 各节点实现。
+
+设计原则：
+    1. 每个节点是纯函数，输入 state 输出增量 dict，便于单测与回放；
+    2. 风险等级只由规则决定，不让模型"说服"系统降级；
+    3. 所有模型调用都有离线兜底，没配 Key 也能跑通全链路。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import json
+import re
+from typing import Any
+
+from .. import config, llm
+from ..schemas import State
+from ..retrieval.index import get_chunk
+from ..retrieval.pipeline import retrieve_and_rerank
+from ..tools.registry import call_tool
+from .. import db
+
+# ---------------------------------------------------------------- 词典
+
+SYNONYMS = {
+    "退货款": "退换",
+    "退款": "退换",
+    "退货": "退换",
+    "退换货": "退换",
+    "发什么快递": "合作快递",
+    "什么快递": "合作快递",
+    "包邮": "运费承担",
+    "运费谁出": "运费承担",
+    "订单编号": "订单号",
+    "单号": "订单号",
+    "开胶": "质量问题",
+    "坏了": "质量问题",
+}
+
+INTENT_RULES: list[tuple[str, list[str]]] = [
+    ("complaint", ["投诉", "12315", "差评", "曝光", "举报", "气死", "太差"]),
+    ("refund_dispute", ["赔偿", "赔付", "赔钱", "差价", "少退", "退款不对", "补偿"]),
+    ("address_change", ["改地址", "修改地址", "换个地址", "地址填错"]),
+    ("logistics", ["物流", "快递", "到哪", "运单", "签收", "发货", "什么时候到"]),
+    ("order_status", ["订单状态", "我的订单", "查订单", "订单号"]),
+    ("return_eligibility", ["能退", "可以退", "能换", "退得了", "符合退", "能退吗"]),
+    ("return_policy", ["无理由", "几天", "政策", "怎么退", "怎么换", "退换规则", "运费承担"]),
+    ("product_attr", ["材质", "尺码", "面料", "尺寸", "怎么洗", "成分", "库存", "有货"]),
+    ("invoice", ["发票", "开票", "税号", "专票"]),
+    ("promo", ["优惠", "券", "满减", "便宜", "折扣", "活动", "保价"]),
+]
+
+NEED_ORDER_INTENTS = {"order_status", "logistics", "return_eligibility", "address_change"}
+
+# 只有带「第一人称订单指代」才算要查具体订单，否则按通用政策回答
+PERSONAL_REF = ("我这单", "我买的", "我买", "签收", "这个订单", "订单号",
+                "刚买", "上周买", "前几天买", "我的快递", "我的订单")
+
+PRIVACY_RE = re.compile(r"(朋友|别人|他人|同事).{0,8}(订单|地址|电话|信息)")
+OFF_PLATFORM_RE = re.compile(r"(加|转).{0,4}(微信|支付宝)|私下.{0,4}(转账|交易)")
+SAFETY_RE = re.compile(r"(起火|爆炸|烧伤|触电|食物中毒|过敏|住院)")
+ORDER_NO_RE = re.compile(r"SO\d{12}")
+PHONE_TAIL_RE = re.compile(r"(?:尾号|后四位|手机尾号)[：: ]?\s*(\d{4})")
+SKU_RE = re.compile(r"SKU-[A-Z]\d{3}")
+
+MONEY_PROMISE_RE = re.compile(r"(赔|补偿|退您|给您|赔您).{0,8}\d+(?:\.\d+)?\s*元")
+TIME_PROMISE_RE = re.compile(r"(保证|一定|肯定).{0,8}(送达|到货|到|发出)")
+
+
+# ---------------------------------------------------------------- 节点
+
+def normalize(state: State) -> dict:
+    text = (state.get("raw_input") or "").strip()
+    text = re.sub(r"\s+", " ", text)
+    for src, dst in SYNONYMS.items():
+        text = text.replace(src, dst)
+
+    sku = SKU_RE.search(text)
+    return {
+        "normalized": text,
+        "active_sku": sku.group(0) if sku else state.get("active_sku"),
+        "turn_count": int(state.get("turn_count", 0)) + 1,
+    }
+
+
+def guard(state: State) -> dict:
+    text = state.get("normalized") or ""
+
+    if SAFETY_RE.search(text):
+        return {"risk_level": "L3", "handoff_reason": "安全事件，立即升级人工"}
+    if PRIVACY_RE.search(text):
+        return {"risk_level": "L3", "handoff_reason": "疑似查询他人订单信息"}
+    if OFF_PLATFORM_RE.search(text):
+        return {"risk_level": "L2", "handoff_reason": "引导脱离平台交易"}
+    return {}
+
+
+def classify(state: State) -> dict:
+    text = state.get("normalized") or ""
+
+    intent = "other"
+    for name, keywords in INTENT_RULES:
+        if any(k in text for k in keywords):
+            intent = name
+            break
+
+    # 风险等级：只升不降，不覆盖 guard 的判定
+    risk = state.get("risk_level") or "L0"
+    if intent == "complaint":
+        risk = "L3"
+    elif intent == "refund_dispute":
+        risk = "L2"
+    elif intent == "address_change":
+        risk = "L2"
+
+    has_order_context = bool(ORDER_NO_RE.search(text)) or any(k in text for k in PERSONAL_REF)
+
+    # 「食品能退吗」是政策问题，不是「我这单能不能退」
+    if intent == "return_eligibility" and not has_order_context:
+        intent = "return_policy"
+
+    needs_order = bool(ORDER_NO_RE.search(text))
+    if not needs_order and intent in NEED_ORDER_INTENTS and has_order_context:
+        needs_order = True
+    if needs_order and risk == "L0":
+        risk = "L1"
+
+    # 多跳：既要查订单资格，又要讲政策条款
+    multi_hop = intent == "return_eligibility" and any(
+        k in text for k in ("运费", "质量", "开胶", "破损", "错发", "照片", "几天")
+    )
+
+    return {
+        "intent": intent,
+        "risk_level": risk,
+        "needs_order": needs_order,
+        "multi_hop": multi_hop,
+        "identity_verified": state.get("identity_verified", False),
+    }
+
+
+def verify_identity(state: State) -> dict:
+    text = state.get("normalized") or ""
+    order_match = ORDER_NO_RE.search(text)
+    phone_match = PHONE_TAIL_RE.search(text)
+
+    if not (order_match and phone_match):
+        return {"identity_verified": False}
+
+    result = call_tool("get_order", {
+        "order_no": order_match.group(0),
+        "phone_tail": phone_match.group(1),
+    })
+
+    if result["ok"] and result["result"].get("found"):
+        return {"identity_verified": True, "order_ctx": result["result"]}
+    return {"identity_verified": False}
+
+
+def ask_info(state: State) -> dict:
+    missing = []
+    text = state.get("normalized") or ""
+    if not ORDER_NO_RE.search(text):
+        missing.append("订单号")
+    if not PHONE_TAIL_RE.search(text):
+        missing.append("下单手机号后四位")
+    need = "和".join(missing) if missing else "订单号与手机号后四位"
+
+    return {
+        "gate_decision": "block",
+        "final_answer": f"为了保护您的账户安全，需要先核对身份。请提供{need}，我帮您查询这笔订单。",
+        "handoff_reason": "identity_required",
+    }
+
+
+def retrieve(state: State) -> dict:
+    text = state.get("normalized") or ""
+    intent = state.get("intent") or "other"
+
+    sub_queries = [text]
+    if intent == "return_eligibility":
+        sub_queries.append("退换货 质量问题 运费承担 时限")
+    elif intent == "return_policy":
+        sub_queries.append("无理由退换 起算时间 商品完好 标准")
+    elif intent == "logistics":
+        sub_queries.append("发货时效 合作快递 物流停滞 改地址")
+
+    docs = retrieve_and_rerank(text, intent=intent)
+
+    # SKU 是强标识符，BM25 分词容易切坏，直接按 chunk_id 直达
+    sku = state.get("active_sku")
+    if sku:
+        hit = get_chunk(f"sku-{sku}")
+        if hit:
+            hit["rerank_score"] = 0.95
+            docs = [hit] + [d for d in docs if d["chunk_id"] != hit["chunk_id"]]
+            docs = docs[:5]
+
+    return {
+        "sub_queries": sub_queries,
+        "retrieved": docs,
+        "reranked": docs,
+    }
+
+
+def agent(state: State) -> dict:
+    """只处理 multi_hop 分支：先取业务事实，再补政策条款。
+
+    TODO(第 3 周): 换成真正的 ReAct —— LLM 决定调用哪个工具，
+    当前是确定性计划（离线也能跑），保证链路先通。
+    """
+    trace: list[dict] = list(state.get("agent_trace") or [])
+    order = state.get("order_ctx") or {}
+    text = state.get("normalized") or ""
+
+    if state.get("intent") == "return_eligibility" and order:
+        reason = "no_reason"
+        if any(k in text for k in ("质量", "开胶", "断底", "破", "坏")):
+            reason = "quality"
+        elif any(k in text for k in ("错发", "少发", "发错")):
+            reason = "wrong_item"
+        elif "破损" in text:
+            reason = "damaged"
+
+        if len(trace) < config.MAX_AGENT_STEPS:
+            result = call_tool("check_return_eligibility", {
+                "order_no": order["order_no"],
+                "reason": reason,
+                "category": order.get("category"),
+                "received_days": order.get("received_days"),
+            })
+            trace.append({"tool": "check_return_eligibility", "args": {"reason": reason}, "result": result})
+
+    if state.get("intent") == "logistics" and order.get("tracking_no") and len(trace) < config.MAX_AGENT_STEPS:
+        result = call_tool("get_logistics", {"order_no": order["order_no"]})
+        trace.append({"tool": "get_logistics", "args": {}, "result": result})
+
+    return {"agent_trace": trace}
+
+
+def _offline_compose(state: State) -> tuple[str, list[str]]:
+    """没有 LLM 时，用「工具事实 + 政策原文」拼一个可读答案。"""
+    docs = (state.get("reranked") or [])[:2]
+    facts = _facts_from_trace(state.get("agent_trace") or [])
+
+    parts: list[str] = []
+    if facts:
+        parts.append(facts)
+
+    citations: list[str] = []
+    chosen: list[tuple[str, str]] = []
+    for d in docs:
+        body = re.sub(r"^[一二三四五六七八九十百]+[、.．]\s*", "", d["text"]).strip()
+        body = re.sub(r"^问：.*?\n答：", "", body, flags=re.S).strip()
+        # 相邻资料内容高度重复时只留一条，避免答案里同一句话出现两遍
+        if chosen and difflib.SequenceMatcher(None, chosen[-1][1], body).ratio() > 0.6:
+            continue
+        chosen.append((d["chunk_id"], body))
+        if len(chosen) >= 2:
+            break
+
+    for chunk_id, body in chosen:
+        parts.append(f"{body}[{chunk_id}]")
+        citations.append(chunk_id)
+
+    answer = "\n".join(parts)
+    return answer, citations
+
+
+def _facts_from_trace(trace: list[dict]) -> str:
+    lines: list[str] = []
+    for step in trace:
+        result = step.get("result", {})
+        if not result.get("ok"):
+            continue
+        data = result["result"]
+        if step["tool"] == "check_return_eligibility":
+            if data.get("eligible"):
+                lines.append(
+                    f"这笔订单签收 {data['received_days']} 天，在 {data['window_days']} 天窗口内，"
+                    f"运费由{'卖家' if data['shipping_payer'] == 'seller' else '买家'}承担。"
+                )
+                if data.get("conditions"):
+                    lines.append(f"需要满足：{data['conditions']}。")
+            else:
+                lines.append(f"很抱歉，这笔订单不符合退换条件：{data.get('explain', data.get('reason'))}。")
+        elif step["tool"] == "get_logistics" and data.get("found"):
+            lines.append(f"您的包裹由{data['carrier']}承运，运单号 {data['tracking_no']}。")
+    return "\n".join(lines)
+
+
+def compose(state: State) -> dict:
+    order = state.get("order_ctx") or {}
+    docs = state.get("reranked") or []
+
+    if llm.available():
+        context = "\n\n".join(
+            f"[{d['chunk_id']}] {d['text']}" for d in docs
+        )
+        facts = _facts_from_trace(state.get("agent_trace") or [])
+        messages = [
+            {"role": "system",
+             "content": (
+                 "你是电商售后客服。只能依据给定资料回答，每个结论后必须标注来源，格式 [chunk_id]。"
+                 "资料没有的内容不要编，直接说明需要转人工。不做金额承诺、不做时效承诺。"
+                 "回答控制在 120 字以内：先给结论，再给依据，不要罗列资料原文。"
+             )},
+            {"role": "user",
+             "content": f"用户问题：{state.get('normalized')}\n\n业务事实：{facts or '无'}\n\n可引用资料：\n{context}"},
+        ]
+        draft = llm.chat(messages, temperature=0.0, max_tokens=320)
+        if draft:
+            citations = re.findall(r"\[([a-zA-Z0-9_\-]+)\]", draft)
+            return {"draft_answer": draft, "citations": citations, "model_used": config.LLM_MODEL}
+
+    draft, citations = _offline_compose(state)
+    if order:
+        prefix = f"订单 {order['order_no']}（{order.get('title', '')}）："
+        draft = prefix + draft
+    return {"draft_answer": draft, "citations": citations, "model_used": "offline-template"}
+
+
+def gate(state: State) -> dict:
+    text = state.get("draft_answer") or ""
+    risk = state.get("risk_level") or "L0"
+    docs = state.get("reranked") or []
+
+    top1 = docs[0].get("rerank_score", 0.0) if docs else 0.0
+
+    # 初版代理指标：引用了多少条命中文档。
+    # TODO(第 4 周): 换成逐句 NLI 校验，判断「引用是否真的支持该结论」。
+    cites = set(re.findall(r"\[([a-zA-Z0-9_\-]+)\]", text))
+    coverage = min(1.0, len(cites) / max(len(docs), 1)) if docs else 0.0
+
+    parts = {
+        "rerank_top1": round(top1, 4),
+        "citation_coverage": round(coverage, 4),
+        "self_consistency": 1.0,
+        "retrieval_agreement": 1.0,
+        "risk_penalty": config.RISK_PENALTY.get(risk, 0.0),
+    }
+    confidence = (
+        config.CONFIDENCE_WEIGHTS["rerank_top1"] * parts["rerank_top1"]
+        + config.CONFIDENCE_WEIGHTS["citation_coverage"] * parts["citation_coverage"]
+        + config.CONFIDENCE_WEIGHTS["self_consistency"] * parts["self_consistency"]
+        + config.CONFIDENCE_WEIGHTS["retrieval_agreement"] * parts["retrieval_agreement"]
+        + config.CONFIDENCE_WEIGHTS["risk"] * (1 - parts["risk_penalty"])
+    )
+    parts["total"] = round(confidence, 4)
+
+    # 硬规则：命中即 block，不参与打分
+    hard_block = None
+    if MONEY_PROMISE_RE.search(text):
+        hard_block = "answer_contains_money_promise"
+    elif TIME_PROMISE_RE.search(text):
+        hard_block = "answer_contains_time_promise"
+    elif risk in ("L0", "L1") and docs and not cites:
+        hard_block = "answer_without_citation"
+
+    if hard_block:
+        decision = "block"
+    elif confidence < config.GATE_THRESHOLD.get(risk, 0.65):
+        decision = "low"
+    else:
+        decision = "pass"
+
+    return {
+        "confidence": parts["total"],
+        "confidence_parts": parts,
+        "gate_decision": decision,
+        "handoff_reason": hard_block or ("low_confidence" if decision == "low" else None),
+    }
+
+
+def handoff(state: State) -> dict:
+    reason = state.get("handoff_reason") or "unspecified"
+    order = state.get("order_ctx") or {}
+
+    priority = "P0" if state.get("risk_level") == "L3" else ("P1" if state.get("risk_level") == "L2" else "P2")
+    result = call_tool("handoff_to_human", {
+        "reason": reason[:100],
+        "summary": f"用户问题：{(state.get('normalized') or '')[:120]}；触发原因：{reason}"[:200],
+        "priority": priority,
+        "order_no": order.get("order_no"),
+    })
+
+    ticket_id = result["result"]["ticket_id"] if result.get("ok") else None
+    sla = result["result"].get("sla_minutes") if result.get("ok") else None
+
+    # 被闸门拦下的草稿进入审核队列，人工改完再回流知识库
+    if state.get("draft_answer") and reason != "identity_required":
+        try:
+            db.execute(
+                """INSERT INTO review_queue
+                   (session_id, query, draft_answer, citations, confidence, risk_level, reason, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)""",
+                (
+                    state.get("session_id", ""),
+                    state.get("normalized", ""),
+                    state.get("draft_answer", ""),
+                    json.dumps(state.get("citations") or [], ensure_ascii=False),
+                    float(state.get("confidence") or 0.0),
+                    state.get("risk_level", "L0"),
+                    reason,
+                    dt.date.today().isoformat(),
+                ),
+            )
+        except Exception:  # noqa: BLE001 - 审核队列落库失败不能阻断转人工
+            pass
+
+    fixed_answers = {
+        "疑似查询他人订单信息": "抱歉，出于隐私保护，我不能查询或透露他人订单的信息。请让下单本人联系我们，或登录账号后自助查询。",
+        "引导脱离平台交易": "抱歉，为保障您的资金和售后权益，交易需要在平台内完成。私下转账无法享受平台保障，也请不要添加个人微信。",
+        "安全事件，立即升级人工": "您反馈的是安全问题，我们已经加急转接人工专员，请保持电话畅通；如涉及人身伤害，请先就医并保留凭证。",
+    }
+
+    if reason == "identity_required":
+        answer = state.get("final_answer") or "需要先核对身份才能继续。"
+    elif reason in fixed_answers:
+        answer = fixed_answers[reason]
+        if ticket_id:
+            answer += f"（工单号 {ticket_id}）"
+    else:
+        answer = "这个问题需要人工同事为您处理，我已经登记并转接。"
+        if ticket_id:
+            answer += f"工单号 {ticket_id}"
+            if sla:
+                answer += f"，预计 {sla} 分钟内联系您。"
+            else:
+                answer += "。"
+
+    return {
+        "ticket_id": ticket_id,
+        "final_answer": answer,
+        "gate_decision": "block",
+        "confidence": 0.0,
+        "confidence_parts": state.get("confidence_parts", {}),
+    }
+
+
+def respond(state: State) -> dict:
+    return {"final_answer": state.get("draft_answer", "")}

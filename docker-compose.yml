@@ -1,0 +1,26 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      SHOP_DB: /app/mock/shop.db
+      CHUNK_FILE: /app/data/chunks.jsonl
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      GATE_L0: ${GATE_L0:-0.65}
+      GATE_L1: ${GATE_L1:-0.75}
+    volumes:
+      - ./mock:/app/mock
+      - ./data:/app/data
+    command: >
+      sh -c "python mock/gen_seed.py &&
+             python mock/load_mock.py &&
+             python -m app.ingestion.chunk &&
+             uvicorn app.api.main:app --host 0.0.0.0 --port 8000"
+
+  # TODO(第 6 周): 接入 Langfuse 自托管，做全链路 trace 与成本面板
+  # langfuse:
+  #   image: langfuse/langfuse:latest
+  #   ports: ["3000:3000"]

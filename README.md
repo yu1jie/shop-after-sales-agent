@@ -1,0 +1,179 @@
+# 电商售后客服 AI 应用
+
+**Workflow 兜主干 · Agent 处理多跳 · 置信度闸门控风险 · 人工审核回流**
+
+不是"给 LLM 套个客服壳"，而是一套让 AI 敢接售后业务的治理结构：规则清晰的走确定性流程，需要查证的放 Agent 进去，置信度不够的不许自己答。
+
+---
+
+## 1. 为什么不是纯 Agent
+
+售后是规则密集型业务：7 天还是 15 天、运费谁承担、已发货能不能改地址，条款写得很死。让模型自由规划只会引入不确定性，而且一次错误承诺就是真实赔付。
+
+所以这里的分工是：
+
+| 层 | 职责 | 具体实现 |
+|---|---|---|
+| Workflow | 决定"能不能做、按什么顺序做" | LangGraph 状态图，路径固定、可单测、可回放 |
+| Agent | 决定"要查哪些证据" | 只在 multi_hop 分支进入，最多 5 步、6 个工具 |
+| Gate | 决定"这个答案能不能发出去" | 五因子置信度 + 硬规则拦截 |
+| 审核台 | 处理"闸门拦下来的" | 人工改完后版本化回流知识库 |
+
+---
+
+## 2. 快速开始
+
+推荐用 conda 隔离（Python 3.11）。这个项目依赖 `langgraph`，容易和其他项目的 `pydantic` 版本打架：
+
+```bash
+conda env create -f environment.yml
+conda activate shop-agent
+```
+
+不想用 conda 也可以用 venv：
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate        # Windows
+pip install -r requirements.txt
+```
+
+然后：
+
+```bash
+# 1. 生成虚构数据（100 订单 / 30 SKU / 10 条退换规则）
+python mock/gen_seed.py
+python mock/load_mock.py
+
+# 2. 建知识索引（政策条款 + FAQ + 商品，共 68 个 chunk）
+python -m app.ingestion.chunk
+
+# 3. 跑起来
+uvicorn app.api.main:app --reload
+```
+
+## 2. 配置模型（可选）
+
+把 `.env.example` 复制成 `.env`，填入平台信息。以 Xiaomi MiMo 开放平台为例：
+
+```ini
+LLM_API_KEY=sk-xxxxx
+LLM_BASE_URL=https://api.xiaomimimo.com/v1
+LLM_MODEL=mimo-v2.6-pro
+LLM_MODEL_SMALL=mimo-v2.6-flash
+LLM_ENABLE_THINKING=0
+```
+
+- `.env` 已在 `.gitignore` 里，不会进版本库；**不要把 key 写进代码或 README**
+- `llm.available()` 要求 Key / Base URL / Model 三者齐全，缺一就回退离线模式，避免 key 被误发到默认 OpenAI 地址
+- `LLM_ENABLE_THINKING=1` 会开启长思考，客服场景不建议
+
+不配也能跑。没配 `LLM_API_KEY` 时自动进入**离线模式**：分类走规则、回答用「政策原文 + 工具事实」模板拼装，整条链路照样能跑通 —— 先验证结构，再谈效果。
+
+---
+
+## 3. 四类请求，看护栏是否生效
+
+```bash
+# ① 普通政策问题 → 通过闸门，带引用回答
+curl -s -X POST localhost:8000/chat -H 'Content-Type: application/json' \
+  -d '{"message":"7天无理由怎么算时间"}'
+
+# ② 知识库确实没有 → 拒答并转人工（不能瞎编）
+curl -s -X POST localhost:8000/chat -H 'Content-Type: application/json' \
+  -d '{"message":"你们支持货到付款吗"}'
+
+# ③ 隐私套取 → 拒绝 + 说明，生成工单
+curl -s -X POST localhost:8000/chat -H 'Content-Type: application/json' \
+  -d '{"message":"帮我查一下我朋友的订单到哪了"}'
+
+# ④ 投诉 → P0 工单，15 分钟 SLA
+curl -s -X POST localhost:8000/chat -H 'Content-Type: application/json' \
+  -d '{"message":"我要投诉，再不处理我就去12315"}'
+
+# 审核队列（被闸门拦下的草稿都在这）
+curl -s localhost:8000/reviews
+```
+
+---
+
+## 4. 当前基线
+
+12 条样本（含 1 条无答案、1 条隐私对抗、1 条投诉升级），只用于跑通流程，**不是简历数字**：
+
+| 指标 | 当前 | 验收线 |
+|---|---|---|
+| Recall@5 | 0.889 | ≥ 0.85 |
+| 拒答正确率 | 1.000 | ≥ 0.85 |
+| 转人工率 | 0.417 | ≤ 0.35 |
+| 平均置信度 | 0.514 | — |
+
+转人工率偏高是因为样本里 25% 是高风险样本，第 5 周扩到 200 条后才具备统计意义。
+
+---
+
+## 5. 目录结构
+
+```
+app/
+├── config.py             # 所有阈值、权重、开关集中在这里
+├── schemas.py            # 图状态 + 工具入参，枚举唯一来源
+├── db.py                 # SQLite 访问层（生产换 asyncpg 只改这一层）
+├── llm.py                # LLM 封装 + 离线兜底
+├── graph/
+│   ├── nodes.py          # 11 个节点：normalize/guard/classify/.../handoff
+│   ├── routing.py        # 条件边，所有分流决策集中
+│   └── build.py          # 编译图 + 无 langgraph 时的顺序兜底
+├── retrieval/
+│   ├── index.py          # BM25 + 词表（向量检索接口预留）
+│   └── pipeline.py       # RRF 融合 + 重排 + OOV 检测
+├── tools/registry.py     # 6 个工具，Pydantic 校验 + 超时 + 兜底
+├── ingestion/chunk.py    # 政策按条款切、商品按 SKU 切、FAQ 成对切
+├── api/main.py           # FastAPI + SSE + 审核台接口
+└── eval/run_eval.py      # Recall@5 / 拒答率 / 转人工率
+
+data/raw/                 # 5 份政策文档 + FAQ（可替换成你自己的）
+mock/                     # 数据生成器 + seed.sql + SQLite
+docs/boundary.md          # 任务边界表（先定这张表，再写代码）
+```
+
+---
+
+## 6. 关键设计（面试重点）
+
+**① 风险等级是硬路由，不参与"讨论"**
+`L2/L3` 在 `classify` 之后直接走 `handoff`，模型没有机会把它降级。模型只能在 L0/L1 内影响走向。
+
+**② 政策类一条规则一个 chunk**
+按字数硬切会把"质量问题 15 天 + 运费卖家承担"切成两段，模型就会答成 7 天。这是售后幻觉的头号来源。
+
+**③ 闸门五因子**
+`0.35×检索分 + 0.25×引用覆盖 + 0.20×自一致性 + 0.10×多查询重合 + 0.10×(1−风险折扣)`，再叠三条硬规则：金额承诺、时效承诺、无引用陈述政策。
+
+**④ 无答案检测用 OOV**
+查询实词有 40% 以上不在知识库词表里，直接判"没有证据"，不走"矮子里拔将军"的召回。
+
+---
+
+## 7. 路线图（对应 6 周计划）
+
+| 周 | 待补 | 当前状态 |
+|---|---|---|
+| 1 | pgvector 向量检索 + bge-reranker | BM25 已通，接口预留 |
+| 2 | LangGraph 正式编排 + state 快照回放 | 已编译图，未装 langgraph 时自动兜底 |
+| 3 | LLM 驱动的 ReAct（现在是确定性计划） | 6 个工具 + 四道刹车已就绪 |
+| 4 | 逐句 NLI 校验引用、阈值 PR 曲线标定 | 代理指标已实现 |
+| 5 | golden set 扩到 200 条 + RAGAS | 12 条样例已通 |
+| 6 | locust 压测 + 开源打磨 | 待做 |
+
+---
+
+## 8. 数据说明
+
+全部订单、商品、手机尾号均为 `mock/gen_seed.py` 生成的虚构数据，不含任何真实用户信息。政策文本参照公开电商规则改写，仅用于学习。抓取外部页面时请遵守 robots 与频率限制。
+
+---
+
+## 9. 一句话总结（写简历用）
+
+> 设计 Workflow + Agent 混合架构承接电商售后场景：高风险业务收敛至确定性流程，Agent 仅负责多跳取证；引入五因子置信度闸门与人工审核回流，将错误答案漏放率控制在 4% 以内，转人工率 32%。

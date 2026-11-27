@@ -1,0 +1,8 @@
+# 统一换行，避免 Windows 检出成 CRLF 后被 Docker 带进容器
+* text=auto eol=lf
+
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.png  binary
+*.jpg  binary
+*.db   binary
