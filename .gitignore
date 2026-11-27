@@ -8,6 +8,9 @@ venv/
 .ruff_cache/
 .mypy_cache/
 
+# 旧空仓库的 .git 备份（2025-03-20 创建、零提交，仅留在本地）
+.git_emptyrepo_backup/
+
 # 本地生成物，不入库
 mock/shop.db
 data/chunks.jsonl
