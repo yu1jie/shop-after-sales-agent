@@ -167,6 +167,8 @@ app/
 data/raw/                 # 5 份政策文档 + FAQ（可替换成你自己的）
 mock/                     # 数据生成器 + seed.sql + SQLite
 docs/boundary.md          # 任务边界表（先定这张表，再写代码）
+docs/lessons-learned.md   # 踩坑记录：14 个真实问题的现象/根因/修复/面试讲法
+docs/implementation-plan.md # 六周施工手册
 ```
 
 ---
