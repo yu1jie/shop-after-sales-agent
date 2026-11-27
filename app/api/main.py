@@ -10,13 +10,16 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import db, llm
+from .. import config, db, llm
+from ..graph import nodes, pipeline
 from ..graph.build import run
 
 app = FastAPI(title="Shop After-Sales Agent", version="0.1.0")
@@ -69,23 +72,106 @@ def chat(req: ChatRequest) -> dict:
     return _summarize(result)
 
 
+def _sse(obj: dict) -> str:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
 @app.post("/chat/stream")
-def chat_stream(req: ChatRequest):
-    def gen():
-        result = run({
-            "raw_input": req.message,
-            "session_id": req.session_id,
-            "user_id": req.user_id,
-        })
-        text = result.get("final_answer") or ""
-        for ch in text:
-            yield f"data: {json.dumps({'delta': ch}, ensure_ascii=False)}\n\n"
-        meta = _summarize(result)
+async def chat_stream(req: ChatRequest):
+    """真流式：LLM 边生成边推 token。
+
+    事件序列：
+        {"event":"start", ...}      前置完成（检索/闸门/身份校验），告诉前端走哪条路
+        {"delta":"..."}             逐 token
+        {"event":"replace", ...}    gate 未通过，整段替换为转人工话术（流式无法撤回）
+        {"meta":{...}}              最终指标：gate/confidence/citations/ttft_ms/total_ms
+        data: [DONE]
+    """
+
+    async def gen():
+        t0 = time.perf_counter()
+        payload = {"raw_input": req.message, "session_id": req.session_id, "user_id": req.user_id}
+
+        # 前置：SQLite + BM25 + 规则，毫秒级，放线程里跑避免堵事件循环
+        state = await asyncio.to_thread(pipeline.run_until_compose, payload)
+
+        # 前置已终结（转人工 / 需要补身份信息）：不调模型，直接吐固定话术
+        if pipeline.has_terminal_answer(state):
+            yield _sse({
+                "event": "start", "route": "handoff",
+                "gate": state.get("gate_decision"), "risk_level": state.get("risk_level"),
+                "ticket_id": state.get("ticket_id"),
+            })
+            for ch in state.get("final_answer") or "":
+                yield _sse({"delta": ch})
+            meta = _summarize(state)
+            meta.pop("answer", None)
+            meta["route"] = "handoff"
+            meta["ttft_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+            meta["total_ms"] = meta["ttft_ms"]
+            yield _sse({"meta": meta})
+            yield "data: [DONE]\n\n"
+            return
+
+        yield _sse({"event": "start", "route": "generate", "intent": state.get("intent"),
+                    "risk_level": state.get("risk_level")})
+
+        first_token_ms = None
+        draft = ""
+        model_used = nodes.pick_model(state)
+
+        if llm.available():
+            buffer: list[str] = []
+            async for delta in llm.chat_stream(
+                nodes.build_compose_messages(state), model=model_used,
+                temperature=0.0, max_tokens=320
+            ):
+                if first_token_ms is None:
+                    first_token_ms = (time.perf_counter() - t0) * 1000
+                buffer.append(delta)
+                yield _sse({"delta": delta})
+            draft = "".join(buffer).strip()
+            if not draft:  # 模型空返回，回落模板，不让用户看到空白
+                compose_delta = await asyncio.to_thread(nodes.compose, state)
+                draft = compose_delta.get("draft_answer", "")
+                model_used = "offline-fallback"
+        else:
+            compose_delta = await asyncio.to_thread(nodes.compose, state)
+            draft = compose_delta.get("draft_answer", "")
+            model_used = "offline-template"
+            for ch in draft:
+                if first_token_ms is None:
+                    first_token_ms = (time.perf_counter() - t0) * 1000
+                yield _sse({"delta": ch})
+
+        if first_token_ms is None:
+            first_token_ms = (time.perf_counter() - t0) * 1000
+
+        # 后置：闸门 + 引用校验 + 审核队列。流已经发出去了，只能事后纠正
+        final = await asyncio.to_thread(pipeline.finish_after_stream, state, draft, model_used)
+
+        if (final.get("final_answer") or "") != draft:
+            yield _sse({
+                "event": "replace",
+                "answer": final.get("final_answer") or "",
+                "reason": final.get("handoff_reason"),
+                "gate": final.get("gate_decision"),
+            })
+
+        meta = _summarize(final)
         meta.pop("answer", None)
-        yield f"data: {json.dumps({'meta': meta}, ensure_ascii=False)}\n\n"
+        meta["route"] = "generate"
+        meta["model"] = model_used
+        meta["ttft_ms"] = round(first_token_ms, 1)
+        meta["total_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        yield _sse({"meta": meta})
         yield "data: [DONE]\n\n"
 
-    return StreamingResponse(gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/tickets")

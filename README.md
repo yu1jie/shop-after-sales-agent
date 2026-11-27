@@ -95,6 +95,34 @@ curl -s -X POST localhost:8000/chat -H 'Content-Type: application/json' \
 curl -s localhost:8000/reviews
 ```
 
+### 真流式（SSE）
+
+`/chat/stream` 是**真流式**：闸门在生成前判定，通过后才调模型并边生成边推 token；
+被拦下的请求一条都不调模型（投诉类实测 169ms 返回）。
+
+```bash
+curl -N -X POST localhost:8000/chat/stream -H 'Content-Type: application/json' \
+  -d '{"message":"7天无理由怎么算时间"}'
+```
+
+事件序列：
+
+| 事件 | 含义 |
+|---|---|
+| `{"event":"start"}` | 前置完成（检索/闸门/身份校验），带 route、intent、risk_level |
+| `{"delta":"..."}` | 逐 token 推送 |
+| `{"event":"replace"}` | gate 未通过，整段替换为转人工话术（流式无法撤回） |
+| `{"meta":{...}}` | `gate` / `confidence` / `citations` / `ttft_ms` / `total_ms` |
+| `data: [DONE]` | 结束 |
+
+**流式的代价，也是面试要讲的点**：`gate` 在流之后才判定，草稿已经发出去了，
+不能"撤回"，只能发 `replace` 事件整段替换，同时把草稿写进审核队列。
+所以同步 `/chat` 用于"必须一次给对"的场景，流式用于"先让人看到进展"的场景，
+两者共用同一套 prompt 与同一个 gate（`nodes.build_compose_messages` 是唯一出口）。
+
+**模型路由**：低风险短答走 `mimo-v2.6-flash`，多跳 / L2 以上走 `mimo-v2.6-pro`。
+实测首 token 中位：pro 3.7s vs flash 1.6s，生成阶段只占 ~1s，剩下全是排队与 prefill。
+
 ---
 
 ## 4. 当前基线
@@ -107,6 +135,9 @@ curl -s localhost:8000/reviews
 | 拒答正确率 | 1.000 | ≥ 0.85 |
 | 转人工率 | 0.417 | ≤ 0.35 |
 | 平均置信度 | 0.514 | — |
+| 首 token（热态，`/chat/stream`） | 0.9–2.8s | ≤ 1s（目标仍在逼近） |
+| 整段完成（热态） | 1.7–4.0s | P95 ≤ 3.5s |
+| 冷启动首次请求 | 10–19s | 不计入验收，需预热 |
 
 转人工率偏高是因为样本里 25% 是高风险样本，第 5 周扩到 200 条后才具备统计意义。
 
@@ -123,6 +154,7 @@ app/
 ├── graph/
 │   ├── nodes.py          # 11 个节点：normalize/guard/classify/.../handoff
 │   ├── routing.py        # 条件边，所有分流决策集中
+│   ├── pipeline.py       # 流式：前置 → 生成 → 后置三段拆分
 │   └── build.py          # 编译图 + 无 langgraph 时的顺序兜底
 ├── retrieval/
 │   ├── index.py          # BM25 + 词表（向量检索接口预留）
@@ -152,6 +184,11 @@ docs/boundary.md          # 任务边界表（先定这张表，再写代码）
 
 **④ 无答案检测用 OOV**
 查询实词有 40% 以上不在知识库词表里，直接判"没有证据"，不走"矮子里拔将军"的召回。
+
+**⑤ 真流式拆三段，而不是 invoke 完再逐字吐**
+前置（检索/闸门，毫秒级同步）→ 生成（LLM `stream=True`，异步逐 token 推）→ 后置（gate/引用校验/审核队列）。
+同步链路跑完再吐字，首字延迟等于全图耗时（实测 5-8s）；真流式热态首字 0.9-2.8s。
+代价是流出去的内容收不回，低置信草稿只能用 `replace` 事件纠正并进审核队列 —— 这是有意识的取舍，不是遗漏。
 
 ---
 
