@@ -13,9 +13,11 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .. import config, db, llm
@@ -23,6 +25,20 @@ from ..graph import nodes, pipeline
 from ..graph.build import run
 
 app = FastAPI(title="Shop After-Sales Agent", version="0.1.0")
+
+_ROOT = Path(__file__).resolve().parents[2]
+_STATIC = _ROOT / "static"
+if _STATIC.exists():
+    app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    """演示台：一个单文件页面，流式对话 + 闸门面板 + 审核队列。"""
+    page = _STATIC / "index.html"
+    if not page.exists():
+        raise HTTPException(404, "static/index.html 不存在")
+    return FileResponse(page, media_type="text/html")
 
 
 class ChatRequest(BaseModel):

@@ -52,7 +52,14 @@ python -m app.ingestion.chunk
 uvicorn app.api.main:app --reload
 ```
 
-## 2. 配置模型（可选）
+打开两个地址：
+
+| 地址 | 用途 |
+|---|---|
+| `http://127.0.0.1:8000/` | **演示台**：流式对话 + 闸门/置信度面板 + 审核队列，单文件页面，无构建 |
+| `http://127.0.0.1:8000/docs` | 接口文档（Swagger），可直接点 Try it out |
+
+### 配置模型（可选）
 
 把 `.env.example` 复制成 `.env`，填入平台信息。以 Xiaomi MiMo 开放平台为例：
 
@@ -193,7 +200,8 @@ app/
 └── eval/run_eval.py      # Recall@5 / 拒答率 / 转人工率
 
 data/raw/                 # 5 份政策文档 + FAQ（可替换成你自己的）
-mock/                     # 数据生成器 + seed.sql + SQLite
+mock/                     # 数据生成器 + seed.sql + SQLite + golden set 生成器
+static/index.html         # 演示台（单文件，无构建）
 docs/boundary.md          # 任务边界表（先定这张表，再写代码）
 docs/lessons-learned.md   # 踩坑记录：14 个真实问题的现象/根因/修复/面试讲法
 docs/implementation-plan.md # 六周施工手册
