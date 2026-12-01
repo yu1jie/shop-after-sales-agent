@@ -128,10 +128,14 @@ def classify(state: State) -> dict:
     if needs_order and risk == "L0":
         risk = "L1"
 
-    # 多跳：既要查订单资格，又要讲政策条款
-    multi_hop = intent == "return_eligibility" and any(
-        k in text for k in ("运费", "质量", "开胶", "破损", "错发", "照片", "几天")
-    )
+    # 多跳 = 一个回答需要两个信息源：订单事实 + 政策条款。
+    # 只要「问的是我这单能不能退」且「需要核验订单」，就必然是两跳。
+    #
+    # 不再靠关键词猜（原规则匹配「运费/质量/开胶/破损/错发/照片/几天」）：
+    # 「订单 SO… 签收 3 天了还能退吗？尾号 5513」不含这些词，被判成单跳，
+    # 结果 order_ctx 已经查到手了却不调用 check_return_eligibility，
+    # 用户说签收 3 天、库里实际 7 天，系统照着用户的说法就答了。
+    multi_hop = intent == "return_eligibility" and needs_order
 
     return {
         "intent": intent,
