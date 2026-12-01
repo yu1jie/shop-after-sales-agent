@@ -15,8 +15,8 @@ from typing import Any
 
 from .. import config, llm
 from ..schemas import State
-from ..retrieval.index import get_chunk
-from ..retrieval.pipeline import retrieve_and_rerank
+from ..retrieval.index import get_chunk, get_index
+from ..retrieval.pipeline import content_terms, is_identifier, retrieve_and_rerank
 from ..tools.registry import call_tool
 from .. import db
 
@@ -349,6 +349,85 @@ def compose(state: State) -> dict:
     return {"draft_answer": draft, "citations": citations, "model_used": "offline-template"}
 
 
+# ---------------------------------------------------------------- 置信度因子
+
+def _query_variants(query: str) -> list[str]:
+    """派生措辞不同、语义相近的查询变体，用于检验检索是否稳定。"""
+    variants: list[str] = []
+
+    core = [t for t in content_terms(query) if not is_identifier(t)]
+    if core:
+        variants.append(" ".join(core))
+
+    clauses = [c.strip() for c in re.split(r"[，。？！,?!;；]", query) if c.strip()]
+    if len(clauses) >= 2:
+        variants.append(clauses[-1])
+
+    return [v for v in variants if v and v != query.strip()]
+
+
+def _retrieval_agreement(query: str, base_docs: list[dict]) -> float:
+    """主检索结果与「换个说法问」的结果重合度（Jaccard）。
+
+    高 = 对措辞不敏感，检索稳定；低 = 靠个别词偶然命中，换个说法就散架。
+    没有可用变体时退化为 top1/top2 的分差 —— 分差大说明有明确赢家。
+
+    两边必须取同样条数：base 是 rerank 过滤后的结果（常常只剩 2-3 条），
+    变体若取 top5 再算 Jaccard，分母天然偏大、分数系统性偏低。
+    """
+    if not base_docs:
+        return 0.0
+    base = [d["chunk_id"] for d in base_docs[:5]]
+    base_set = set(base)
+    k = len(base)
+
+    scores: list[float] = []
+    for variant in _query_variants(query):
+        ids = {d["chunk_id"] for d in get_index().search(variant, top_k=k)}
+        if ids:
+            scores.append(len(base_set & ids) / len(base_set | ids))
+
+    if scores:
+        return sum(scores) / len(scores)
+
+    if len(base_docs) >= 2:
+        gap = base_docs[0].get("rerank_score", 0.0) - base_docs[1].get("rerank_score", 0.0)
+        return max(0.0, min(1.0, gap / 0.3))
+    return 0.5
+
+
+def _evidence_text(state: State, cited: set[str]) -> str:
+    """答案被允许使用的全部证据：所引 chunk 原文 + 工具返回事实。
+
+    工具事实必须算进来，否则多跳答案会因为「订单号不在政策原文里」
+    被系统性扣分 —— 那不是幻觉，是两跳本来就该有的内容。
+    """
+    parts = [d.get("text", "") for d in (state.get("reranked") or []) if d["chunk_id"] in cited]
+    for t in state.get("agent_trace") or []:
+        try:
+            parts.append(json.dumps(t.get("result") or {}, ensure_ascii=False))
+        except (TypeError, ValueError):
+            continue
+    return " ".join(parts)
+
+
+def _self_consistency(state: State, answer: str, cited: set[str]) -> float:
+    """答案实词有多少能在它自己的证据里找到（NLI 的廉价代理）。
+
+    低分意味着「说了引用材料里没有的话」，是幻觉的早期信号。
+    真正的 NLI 要逐句判断蕴含关系，这里只做词面覆盖：
+    便宜、离线可算、方向正确，但会把同义改写误判成不支撑。
+    """
+    terms = set(content_terms(answer))
+    if not terms or not cited:
+        return 0.0
+    evidence = _evidence_text(state, cited)
+    if not evidence:
+        return 0.0
+    hit = sum(1 for t in terms if t in evidence)
+    return hit / len(terms)
+
+
 def gate(state: State) -> dict:
     text = state.get("draft_answer") or ""
     risk = state.get("risk_level") or "L0"
@@ -363,11 +442,17 @@ def gate(state: State) -> dict:
     cites = set(re.findall(r"\[([a-zA-Z0-9_\-]+)\]", text))
     coverage = min(1.0, len(cites) / min(3, len(docs))) if docs else 0.0
 
+    # 这两个因子曾写死为 1.0（合计权重 0.30），等于所有答案白送 0.30 分，
+    # 让 0.75 的阈值实际只在衡量 0.45 的真实证据 —— 召回完全错误也能过闸门。
+    query = state.get("normalized") or state.get("raw_input") or ""
+    agreement = _retrieval_agreement(query, docs)
+    grounding = _self_consistency(state, text, cites)
+
     parts = {
         "rerank_top1": round(top1, 4),
         "citation_coverage": round(coverage, 4),
-        "self_consistency": 1.0,
-        "retrieval_agreement": 1.0,
+        "self_consistency": round(grounding, 4),
+        "retrieval_agreement": round(agreement, 4),
         "risk_penalty": config.RISK_PENALTY.get(risk, 0.0),
     }
     confidence = (
