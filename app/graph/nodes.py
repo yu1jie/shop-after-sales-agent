@@ -351,6 +351,14 @@ def compose(state: State) -> dict:
 
 # ---------------------------------------------------------------- 置信度因子
 
+# 判断一个子句是不是"问句"。用于在多子句 query 里挑出主问题。
+_QUESTION_HINTS = ("吗", "怎么", "多久", "多少", "谁", "哪", "能不能", "是否", "什么", "如何", "几天")
+
+# 计算 agreement 时只比前几名。前 3 名是核心召回，稳定；
+# 再往后 BM25 就开始抖动（商品文档会随机挤进来）。
+AGREE_TOP_N = 3
+
+
 def _query_variants(query: str) -> list[str]:
     """派生措辞不同、语义相近的查询变体，用于检验检索是否稳定。"""
     variants: list[str] = []
@@ -361,7 +369,13 @@ def _query_variants(query: str) -> list[str]:
 
     clauses = [c.strip() for c in re.split(r"[，。？！,?!;；]", query) if c.strip()]
     if len(clauses) >= 2:
-        variants.append(clauses[-1])
+        # 曾经直接取 clauses[-1]，但多子句问句里最后一个子句常常是**补充问句**：
+        #   「…有质量问题还能退吗？运费谁出」→ 取到「运费谁出」
+        # 它问的是另一件事，拿它去算"换个说法问同一件事"的重合度必然低，
+        # 这会把 agreement 系统性地打成 0.2-0.3，让本可回答的问题被误拒。
+        # 改成优先取最长的疑问子句 —— 那通常才是主问题。
+        q_clauses = [c for c in clauses if any(m in c for m in _QUESTION_HINTS)]
+        variants.append(max(q_clauses, key=len) if q_clauses else clauses[-1])
 
     return [v for v in variants if v and v != query.strip()]
 
@@ -372,14 +386,17 @@ def _retrieval_agreement(query: str, base_docs: list[dict]) -> float:
     高 = 对措辞不敏感，检索稳定；低 = 靠个别词偶然命中，换个说法就散架。
     没有可用变体时退化为 top1/top2 的分差 —— 分差大说明有明确赢家。
 
-    两边必须取同样条数：base 是 rerank 过滤后的结果（常常只剩 2-3 条），
-    变体若取 top5 再算 Jaccard，分母天然偏大、分数系统性偏低。
+    只比前 AGREE_TOP_N 名。前 3 名代表"核心召回"，是稳定的；
+    第 4、5 名在 BM25 里本来就抖动剧烈（sku 商品文档会随机挤进来），
+    让它们参与 Jaccard 等于让噪声决定"检索稳不稳"：
+        base   [return-004, faq-002, faq-005, faq-007, ship-006]
+        变体   [return-004, faq-002, return-005, sku-F003, sku-F006]
+        前 2 名完全一致，Jaccard 却因为后 3 名不同掉到 0.25。
     """
     if not base_docs:
         return 0.0
-    base = [d["chunk_id"] for d in base_docs[:5]]
-    base_set = set(base)
-    k = len(base)
+    k = min(AGREE_TOP_N, len(base_docs))
+    base_set = {d["chunk_id"] for d in base_docs[:k]}
 
     scores: list[float] = []
     for variant in _query_variants(query):
