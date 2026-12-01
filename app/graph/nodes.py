@@ -16,7 +16,7 @@ from typing import Any
 from .. import config, llm
 from ..schemas import State
 from ..retrieval.index import get_chunk, get_index
-from ..retrieval.pipeline import content_terms, is_identifier, retrieve_and_rerank
+from ..retrieval.pipeline import content_terms, is_identifier, rerank, retrieve_and_rerank
 from ..tools.registry import call_tool
 from .. import db
 
@@ -383,7 +383,12 @@ def _retrieval_agreement(query: str, base_docs: list[dict]) -> float:
 
     scores: list[float] = []
     for variant in _query_variants(query):
-        ids = {d["chunk_id"] for d in get_index().search(variant, top_k=k)}
+        # 变体也必须走 rerank 再比较：base 是过滤后的结果（常常只剩 3-5 条），
+        # 变体若拿 BM25 原始 top-k，两条流水线的召回宽度不同，
+        # Jaccard 会被系统性压到 0.2 左右 —— 那等于又换了个常数，
+        # 多跳问题会因此 100% 卡在 agreement 这一项上。
+        vdocs = rerank(variant, get_index().search(variant, top_k=k * 2))
+        ids = {d["chunk_id"] for d in vdocs[:k]}
         if ids:
             scores.append(len(base_set & ids) / len(base_set | ids))
 

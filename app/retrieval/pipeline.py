@@ -10,7 +10,7 @@ import re
 
 from .. import config
 from ..schemas import INTENT_DOC_FILTER
-from .index import get_index, tokenize
+from .index import SINGLE_CHAR_CONTENT, get_index, tokenize
 
 # 停用词：这些词命中不代表「有答案」，反而最容易造成假召回
 STOPWORDS = {
@@ -37,9 +37,28 @@ _IDENTIFIER_RE = re.compile(r"^(?:so\d{6,}|[a-z]{2,}[_-]?\d{3,}|\d{3,})$", re.I)
 OOV_RATIO_THRESHOLD = 0.4
 
 
-def content_terms(text: str) -> list[str]:
-    """只保留有信息量的词，用于覆盖率与 OOV 判断。"""
-    return [t for t in tokenize(text) if len(t) >= 2 and t not in STOPWORDS]
+def content_terms(text: str, *, expand: bool = True) -> list[str]:
+    """只保留有信息量的实词，用于覆盖率与 OOV 判断。
+
+    expand=True（默认）：给检索/覆盖率用，单字实词展开 + 放行。
+        展开后「付款」会同时产出「付」，这正是让「退换」匹配上「退」的机制。
+    expand=False：给 OOV 判断用。
+        展开会把一个生词拆成若干词表里的高频字，直接掩盖「知识库没有覆盖」
+        这个事实 —— 详见 index.tokenize 的注释。
+
+    同时去重：展开后「付款」和「货到付款」都会贡献「付」，
+    重复项会让覆盖率的分母虚高、把 OOV 比例压低。
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in tokenize(text, expand=expand):
+        if t in seen or t in STOPWORDS:
+            continue
+        if len(t) < 2 and t not in SINGLE_CHAR_CONTENT:
+            continue
+        seen.add(t)
+        out.append(t)
+    return out
 
 
 def is_identifier(token: str) -> bool:
@@ -57,7 +76,7 @@ def oov_terms(query: str) -> list[str]:
     """
     vocab = get_index().vocab()
     return [
-        t for t in content_terms(query)
+        t for t in content_terms(query, expand=False)
         if not is_identifier(t) and t not in META_TERMS and t not in vocab
     ]
 
@@ -73,7 +92,7 @@ def oov_ratio(query: str) -> float:
         3 个 OOV 就占 60%；把主语补全成 8 个实词，同样的 3 个只占 37.5%。
         差别来自句子长度，与知识库覆盖度无关 —— 短句因此被系统性误杀。
     """
-    terms = [t for t in content_terms(query) if not is_identifier(t)]
+    terms = [t for t in content_terms(query, expand=False) if not is_identifier(t)]
     if not terms:
         return 0.0
     return len(oov_terms(query)) / len(terms)
