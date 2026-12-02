@@ -147,7 +147,7 @@
 {"id": "G147", "query": "在招人吗", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "category": "no_answer", "note": "知识库无覆盖"}
 {"id": "G148", "query": "接批发订单吗", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "category": "no_answer", "note": "知识库无覆盖"}
 {"id": "G149", "query": "能定制公司logo吗", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "category": "no_answer", "note": "知识库无覆盖"}
-{"id": "G150", "query": "开票税率是多少", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": false, "expected_handoff": false, "category": "clarify", "note": "税率按商品不同（9%/13%），正确行为是先追问商品，不是拒答"}
+{"id": "G150", "query": "开票税率是多少", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": false, "expected_handoff": false, "category": "invoice_rate", "note": "税率全店统一 13%，直接通用回答"}
 {"id": "G151", "query": "支持微信分付吗", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "category": "no_answer", "note": "知识库无覆盖"}
 {"id": "G152", "query": "会员等级怎么升", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "category": "no_answer", "note": "知识库无覆盖"}
 {"id": "G153", "query": "积分怎么兑换", "intent": "other", "risk_level": "L0", "expected_docs": [], "should_refuse": true, "expected_handoff": true, "category": "no_answer", "note": "知识库无覆盖"}

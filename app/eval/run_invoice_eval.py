@@ -48,6 +48,17 @@ def judge(case: dict, state: dict) -> tuple[bool, list[str]]:
     invoice_steps = [t for t in trace if t.get("tool") == "get_invoice_info"]
     reasons: list[str] = []
 
+    # 税率全店统一时：直接给税率，不许再追问商品，也不许说「按商品不同」。
+    if case.get("expect_generic_rate"):
+        rate = int(case["expect_generic_rate"])
+        if f"{rate}%" not in answer:
+            reasons.append(f"未直接给出统一税率 {rate}%")
+        if state.get("handoff_reason") == "need_product":
+            reasons.append("税率已统一却仍在追问商品")
+        if any(k in answer for k in ("不同商品", "不一样", "按商品")):
+            reasons.append("税率已统一却仍说按商品不同")
+        return (not reasons), reasons
+
     # 只问税率、没给商品的题：正确行为是追问，不是给一个通用税率。
     if case.get("expect_clarify"):
         if state.get("handoff_reason") != "need_product":

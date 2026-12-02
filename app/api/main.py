@@ -116,7 +116,9 @@ async def chat_stream(req: ChatRequest):
             # need_product 是「只问税率但没给商品」的追问，不是转人工。
             # 前端 route=handoff 会打「直接转人工」角标，标错会把追问说成转人工。
             terminal_route = (
-                "clarify" if state.get("handoff_reason") == "need_product" else "handoff"
+                "clarify"
+                if state.get("handoff_reason") in ("need_product", "rate_uniform")
+                else "handoff"
             )
             yield _sse({
                 "event": "start", "route": terminal_route,

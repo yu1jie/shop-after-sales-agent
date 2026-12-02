@@ -301,21 +301,23 @@ def clarify_invoice_rate(state: State) -> dict:
         lines.append("17% 不是现行专票税率。")
 
     if len(rates) == 1:
+        # 全店税率唯一 —— 通用问题就通用回答，不再追问商品。
         lines.append(f"本店可开专票的商品统一按 {rates[0]}% 开具。")
-        lines.append("如需确认某件商品能否开专票，告诉我商品编号即可。")
+        reason = "rate_uniform"
     else:
         span = "、".join(f"{r}%" for r in rates)
         lines.append("不同商品的专票税率不一样，需要先确认是哪件商品。")
         lines.append("请告诉我商品编号（如 SKU-A001）或订单号，我帮您确认这一单。")
         lines.append(f"参考：可开专票的商品现行税率为 {span}；代销、清仓、散装、赠品等仅支持电子普通发票。")
+        reason = "need_product"
 
     return {
         "final_answer": "\n".join(lines),
         "citations": [],
         "confidence": 0.0,
         "gate_decision": "low",
-        # main.py 用它把流式路由标成 clarify，避免前端显示「直接转人工」
-        "handoff_reason": "need_product",
+        # main.py 用这个字段把流式路由标成 clarify，避免前端显示「直接转人工」
+        "handoff_reason": reason,
     }
 
 
