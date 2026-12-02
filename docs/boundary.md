@@ -11,6 +11,7 @@
 | 发货时效、合作快递、能否指定快递 | RAG 政策库 | L0 |
 | 商品材质、尺码、洗涤方式、库存 | 商品库字段直答 | L0 |
 | 发票开具规则、优惠券使用规则 | RAG 政策库 | L0 |
+| 某个商品能否开专票、开几个点 | Tool: get_invoice_info（按 SKU 查商品主数据） | L0 |
 | 订单状态查询（凭订单号 + 手机尾号） | Tool: get_order | L1 |
 | 物流轨迹查询 | Tool: get_logistics | L1 |
 | 退换资格判定（几天内、什么原因、运费谁出） | Tool: check_return_eligibility | L1 |

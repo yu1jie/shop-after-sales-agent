@@ -116,6 +116,16 @@ class CheckReturnEligibilityArgs(BaseModel):
     received_days: int | None = Field(default=None, ge=0, le=365)
 
 
+class GetInvoiceInfoArgs(BaseModel):
+    """商品级开票能力查询。
+
+    发票能不能开专票、开几个点，是**按商品**决定的：
+    服饰 13%、食品 9%，代销/清仓商品只能开普票。
+    所以必须带 SKU，不能只按政策回答。
+    """
+    sku_id: str = Field(pattern=r"^SKU-[A-Z]\d{3}$")
+
+
 class CreateTicketArgs(BaseModel):
     order_no: str | None = None
     issue_type: str = Field(min_length=2, max_length=30)

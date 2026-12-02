@@ -124,6 +124,35 @@ BUYER_PHONES = ["0138", "2286", "5571", "9902", "3345", "7788", "1104", "6620",
 NOTES = ["", "", "", "", "", "请尽快发货", "送朋友的，麻烦不要放价格单",
          "放门口快递柜就行", "工作日白天不在家，请放驿站"]
 
+# ---------------------------------------------------------------- 发票属性
+# 专票能不能开、开几个点，是**商品级**主数据，不是一条通用政策能覆盖的：
+# 同一个店铺，服饰是 13%，食品按 9%，代销/清仓的商品供应商只给普票。
+# 这里用「类目默认 + 单 SKU 覆盖」模拟真实商品主数据，避免 30 个 SKU 手写漏字段。
+INVOICE_BY_CATEGORY: dict[str, tuple[int, int]] = {
+    "apparel": (1, 13),    # 针织、梭织服装：13%
+    "shoes": (1, 13),      # 鞋靴：13%
+    "appliance": (1, 13),  # 小家电：13%
+    "food": (1, 9),        # 食品/食用农产品：9%
+}
+
+# 例外：这些 SKU 不提供增值税专用发票。
+# 理由写清楚，客服回答时才有话可说 —— 「不支持」本身不是答案。
+INVOICE_OVERRIDE: dict[str, tuple[int, int, str]] = {
+    "SKU-A006": (0, 0, "代销商品，供应商仅开具普通发票"),
+    "SKU-S007": (0, 0, "清仓特价商品，不参与开票"),
+    "SKU-F003": (0, 0, "散装食品，无进项发票"),
+    "SKU-E004": (0, 0, "赠品/样品，不单独开票"),
+}
+
+
+def invoice_of(sku_id: str, category: str) -> tuple[int, int, str]:
+    """返回 (是否可开专票, 税率%, 说明)。"""
+    if sku_id in INVOICE_OVERRIDE:
+        special, rate, note = INVOICE_OVERRIDE[sku_id]
+        return special, rate, note
+    special, rate = INVOICE_BY_CATEGORY.get(category, (1, 13))
+    return special, rate, ""
+
 
 def ago(n: int) -> str:
     return (BASE - timedelta(days=n)).isoformat()
@@ -284,7 +313,10 @@ def build_sql(orders, tickets) -> str:
     care            TEXT,
     price_cents     INTEGER NOT NULL,
     stock           INTEGER NOT NULL,
-    after_sale_note TEXT
+    after_sale_note TEXT,
+    invoice_special INTEGER NOT NULL DEFAULT 1,   -- 能否开增值税专用发票：1/0
+    tax_rate        INTEGER NOT NULL DEFAULT 13,  -- 专票税率（%）
+    invoice_note    TEXT                          -- 不能开专票时的原因，客服要能说出来
 );""")
     add("")
     add("""CREATE TABLE orders (
@@ -352,8 +384,11 @@ def build_sql(orders, tickets) -> str:
     add("")
 
     add("-- ---------- products ----------")
-    add("INSERT INTO products (sku_id, title, category, material, size_chart, care, price_cents, stock, after_sale_note) VALUES")
-    rows = ["    (" + ", ".join(esc(x) for x in p) + ")" for p in PRODUCTS]
+    add("INSERT INTO products (sku_id, title, category, material, size_chart, care, price_cents, stock, after_sale_note, invoice_special, tax_rate, invoice_note) VALUES")
+    rows = []
+    for p in PRODUCTS:
+        special, rate, note = invoice_of(p[0], p[2])
+        rows.append("    (" + ", ".join(esc(x) for x in (*p, special, rate, note)) + ")")
     add(",\n".join(rows) + ";")
     add("")
 

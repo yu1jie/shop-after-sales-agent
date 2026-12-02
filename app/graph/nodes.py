@@ -139,6 +139,12 @@ def classify(state: State) -> dict:
     # 用户说签收 3 天、库里实际 7 天，系统照着用户的说法就答了。
     multi_hop = intent == "return_eligibility" and needs_order
 
+    # 发票也属于「结构 + 政策」两跳：能开几个点要查商品主数据，
+    # 开票流程（要哪些证件、多久开出来）要查政策。
+    # 只有带 SKU 时才需要查表；不带 SKU 就是纯政策问题，单跳即可。
+    if intent == "invoice" and state.get("active_sku"):
+        multi_hop = True
+
     return {
         "intent": intent,
         "risk_level": risk,
@@ -280,6 +286,13 @@ def agent(state: State) -> dict:
         result = call_tool("get_logistics", {"order_no": order["order_no"]})
         trace.append({"tool": "get_logistics", "args": {}, "result": result})
 
+    # 发票：能不能开专票、几个点，取决于**这个商品**，不是店铺政策。
+    # 有 SKU 才查表；没有 SKU 就走 kb_search 讲通用流程（要哪些证件、多久开出来）。
+    sku = state.get("active_sku")
+    if state.get("intent") == "invoice" and sku and len(trace) < config.MAX_AGENT_STEPS:
+        result = call_tool("get_invoice_info", {"sku_id": sku})
+        trace.append({"tool": "get_invoice_info", "args": {"sku_id": sku}, "result": result})
+
     return {"agent_trace": trace}
 
 
@@ -411,6 +424,14 @@ def _facts_from_trace(trace: list[dict]) -> str:
                 lines.append(f"很抱歉，这笔订单不符合退换条件：{data.get('explain', data.get('reason'))}。")
         elif step["tool"] == "get_logistics" and data.get("found"):
             lines.append(f"您的包裹由{data['carrier']}承运，运单号 {data['tracking_no']}。")
+        elif step["tool"] == "get_invoice_info" and data.get("found"):
+            # 发票事实必须原样陈述：说错税率是要赔钱的。
+            lines.append(data["summary"] + "。")
+            if data.get("special_invoice"):
+                lines.append(
+                    "专用发票需提供营业执照、开户许可证、一般纳税人资格证明，"
+                    "审核通过后 3 个工作日内开具。"
+                )
     return "\n".join(lines)
 
 
@@ -425,6 +446,11 @@ def build_compose_messages(state: State) -> list[dict[str, str]]:
              "你是电商售后客服。只能依据给定资料回答，每个结论后必须标注来源，格式 [chunk_id]。"
              "资料没有的内容不要编，直接说明需要转人工。不做金额承诺、不做时效承诺。"
              "回答控制在 120 字以内：先给结论，再给依据，不要罗列资料原文。"
+             # 「业务事实」来自工具查表（订单、物流、商品开票能力），是权威数据。
+             # 早期 prompt 只说「没资料就转人工」，模型拿到 9% 的税率还要加一句
+             # 「建议转人工确认具体税率」——已经查实的数字再让用户去问人，是答非所问。
+             "「业务事实」是系统查库得到的确定数据，高于资料，直接陈述，"
+             "不要再说「建议转人工确认」或「以实际为准」。"
          )},
         {"role": "user",
          "content": f"用户问题：{state.get('normalized')}\n\n业务事实：{facts or '无'}\n\n可引用资料：\n{context}"},

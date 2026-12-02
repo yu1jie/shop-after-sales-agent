@@ -1,0 +1,14 @@
+{"id": "INV001", "query": "SKU-A001 这款能开专票吗", "sku": "SKU-A001", "expect_special": true, "expect_rate": 13, "category": "sku_invoice", "note": "服饰默认 13%"}
+{"id": "INV002", "query": "SKU-A001 开专票的话几个点", "sku": "SKU-A001", "expect_special": true, "expect_rate": 13, "category": "sku_invoice", "note": "问税率，答 13%"}
+{"id": "INV003", "query": "SKU-F001 能开17个点的专票吗", "sku": "SKU-F001", "expect_special": true, "expect_rate": 9, "category": "sku_invoice", "note": "食品 9%，要纠正 17 个点"}
+{"id": "INV004", "query": "SKU-F004 专票税率是多少", "sku": "SKU-F004", "expect_special": true, "expect_rate": 9, "category": "sku_invoice", "note": "食品 9%"}
+{"id": "INV005", "query": "SKU-S001 能开增值税专用发票吗", "sku": "SKU-S001", "expect_special": true, "expect_rate": 13, "category": "sku_invoice", "note": "鞋靴 13%"}
+{"id": "INV006", "query": "SKU-E002 这个能开专票不", "sku": "SKU-E002", "expect_special": true, "expect_rate": 13, "category": "sku_invoice", "note": "小家电 13%"}
+{"id": "INV007", "query": "SKU-A006 能开专票吗", "sku": "SKU-A006", "expect_special": false, "expect_rate": 0, "category": "sku_invoice_negative", "note": "代销商品只能开普票"}
+{"id": "INV008", "query": "SKU-S007 开专票几个点", "sku": "SKU-S007", "expect_special": false, "expect_rate": 0, "category": "sku_invoice_negative", "note": "清仓特价不参与开票"}
+{"id": "INV009", "query": "SKU-F003 能开专票吗", "sku": "SKU-F003", "expect_special": false, "expect_rate": 0, "category": "sku_invoice_negative", "note": "散装食品无进项票"}
+{"id": "INV010", "query": "SKU-E004 能开专票吗", "sku": "SKU-E004", "expect_special": false, "expect_rate": 0, "category": "sku_invoice_negative", "note": "赠品不单独开票"}
+{"id": "INV011", "query": "专票需要什么资料", "sku": null, "expect_special": null, "expect_rate": null, "category": "policy_invoice", "note": "只问流程，不应编税率"}
+{"id": "INV012", "query": "专票多久能开出来", "sku": null, "expect_special": null, "expect_rate": null, "category": "policy_invoice", "note": "3 个工作日"}
+{"id": "INV013", "query": "普通发票怎么开", "sku": null, "expect_special": null, "expect_rate": null, "category": "policy_invoice", "note": "电子普票，备注抬头税号"}
+{"id": "INV014", "query": "退换货之后发票怎么处理", "sku": null, "expect_special": null, "expect_rate": null, "category": "policy_invoice", "note": "冲红 / 红字信息表"}

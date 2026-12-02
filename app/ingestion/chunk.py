@@ -84,6 +84,19 @@ def product_chunks() -> list[dict]:
     rows = db.rows("SELECT * FROM products ORDER BY sku_id")
     chunks = []
     for r in rows:
+        keys = r.keys()
+        # 发票属性是商品级主数据（v0.11 新增）：能不能开专票、开几个点。
+        # 老库没有这两列时按「可开 13%」兜底，避免重跑索引直接崩。
+        special = r["invoice_special"] if "invoice_special" in keys else 1
+        rate = r["tax_rate"] if "tax_rate" in keys else 13
+        note = (r["invoice_note"] if "invoice_note" in keys else "") or ""
+        if special:
+            invoice = f"可开增值税专用发票，税率 {rate}%"
+        else:
+            invoice = "仅支持电子普通发票，不可开增值税专用发票"
+            if note:
+                invoice += f"（{note}）"
+
         text = "\n".join([
             f"商品：{r['title']}（{r['sku_id']}）",
             f"类目：{r['category']}",
@@ -92,6 +105,7 @@ def product_chunks() -> list[dict]:
             f"洗涤保养：{r['care'] or '—'}",
             f"价格：{r['price_cents'] / 100:.2f} 元",
             f"库存：{r['stock']}",
+            f"发票：{invoice}",
             f"售后说明：{r['after_sale_note'] or '—'}",
         ])
         chunks.append({
@@ -103,6 +117,8 @@ def product_chunks() -> list[dict]:
                 "sku_id": r["sku_id"],
                 "category": r["category"],
                 "price_cents": r["price_cents"],
+                "invoice_special": special,
+                "tax_rate": rate,
             },
         })
     return chunks

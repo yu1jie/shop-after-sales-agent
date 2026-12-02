@@ -204,6 +204,42 @@ def _handoff_to_human(args: schemas.HandoffArgs) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 发票
+def _get_invoice_info(args: schemas.GetInvoiceInfoArgs) -> dict:
+    """按 SKU 查开票能力：能不能开专票、税率几个点、不能开的原因。
+
+    为什么不做成「一条通用政策」回答：同一个店铺里食品按 9%、服饰按 13%，
+    代销和清仓商品供应商只给普票。用户问「能开 17 个点的专票吗」，
+    正确答案取决于**他买的那个商品**，不是取决于店铺政策。
+    """
+    row = db.one(
+        "SELECT sku_id, title, category, price_cents, invoice_special, tax_rate, invoice_note "
+        "FROM products WHERE sku_id = ?",
+        (args.sku_id,),
+    )
+    if not row:
+        return {"found": False, "reason": "sku_not_found", "sku_id": args.sku_id}
+
+    special = bool(row["invoice_special"])
+    return {
+        "found": True,
+        "sku_id": row["sku_id"],
+        "title": row["title"],
+        "category": row["category"],
+        "price_yuan": round(row["price_cents"] / 100, 2),
+        "special_invoice": special,
+        "tax_rate": int(row["tax_rate"]) if special else 0,
+        "reason": (row["invoice_note"] or "") if not special else "",
+        # 一句话事实，供 compose 直接引用；工具只给事实，措辞交给模型/模板
+        "summary": (
+            f"{row['title']}（{row['sku_id']}）可开增值税专用发票，税率 {row['tax_rate']}%"
+            if special else
+            f"{row['title']}（{row['sku_id']}）仅支持电子普通发票，不可开增值税专用发票"
+            + (f"：{row['invoice_note']}" if row["invoice_note"] else "")
+        ),
+    }
+
+
 # ---------------------------------------------------------------- 注册表
 
 TOOLS: dict[str, ToolSpec] = {
@@ -246,8 +282,17 @@ TOOLS: dict[str, ToolSpec] = {
         args_model=schemas.CheckReturnEligibilityArgs,
         func=_check_return_eligibility,
     ),
-    "create_ticket": ToolSpec(
-        name="create_ticket",
+    "get_invoice_info": ToolSpec(
+        name="get_invoice_info",
+        description=(
+            "按 SKU 查该商品能否开增值税专用发票、税率几个点。"
+            "正例：用户说『SKU-A001 能开专票吗』『这个能开 17 个点吗』且已知商品。"
+            "反例：用户只问开票流程（『专票要哪些证件』）时不要调用，应改用 kb_search。"
+        ),
+        args_model=schemas.GetInvoiceInfoArgs,
+        func=_get_invoice_info,
+    ),
+    "create_ticket": ToolSpec(        name="create_ticket",
         description=(
             "登记售后工单，用于需要跟进但不必立即转人工的场景。"
             "正例：用户要求补发配件、登记回访。"
