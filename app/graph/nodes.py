@@ -245,6 +245,71 @@ def agent(state: State) -> dict:
     return {"agent_trace": trace}
 
 
+def _top_coverage_gap(docs: list[dict]) -> float:
+    """第一名与第二名的实词覆盖率差。
+
+    差值大 = 有一条文档明显更对得上；差值≈0 = 谁都不比谁强，就是没有相关文档。
+    实测形态：
+        干净的多跳  0.778 / 0.556  -> 差 0.222
+        噪声的多跳  0.600 / 0.600  -> 差 0.000
+    这是"该不该引政策"比阈值更可靠的判据 —— 阈值只能判断单条是否够格，
+    判断不了"这一批里有没有真正相关的"。
+    """
+    if len(docs) < 2:
+        return 1.0
+    return docs[0].get("term_coverage", 0.0) - docs[1].get("term_coverage", 0.0)
+
+
+def _tool_evidence(state: State) -> int:
+    """这一题有没有拿到过可用的工具事实（查单成功 / 物流成功）。
+
+    有 = 1，答案的结论可能来自工具而不是文档，cite 的分母要给它留一格，
+    「无引用陈述政策」的硬规则也要放它一马 —— 它压根没在讲政策。
+    """
+    return 1 if any((t.get("result") or {}).get("ok") for t in (state.get("agent_trace") or [])) else 0
+
+
+def _citable_docs(state: State) -> list[dict]:
+    """这一题真正该被引用的文档。compose 和 gate 必须用同一份判断。
+
+    gap 判据**只对已经有工具事实的题生效**，因为它的前提是「答案已经有了」：
+    多跳问题先查订单、结论已经确定，RAG 文档顶多是补充说明，
+    覆盖率全都持平就说明这批文档没一条真对得上，补进来只会污染答案 —— 那就不引。
+
+    普通问题没有这个前提，答案本来就靠政策原文支撑。
+    把 gap 判据套上去会让绝大多数题的前几名覆盖率咬得太紧（同一批政策文档），
+    citable 全空、一条都不引 —— 实测误拒率 0.300→0.514、sku 拦截 0→0.200。
+    """
+    docs = state.get("reranked") or []
+    if _tool_evidence(state) and _top_coverage_gap(docs) < MIN_COVERAGE_GAP:
+        return []
+    return [d for d in docs if _is_citable(d)][:MAX_CITE_DOCS]
+
+
+def _clip_to_query(text: str, query_terms: set[str]) -> str:
+    """只保留这个 chunk 里与 query 最相关的那几句。
+
+    一个 chunk 里常并列着好几个类目的条款：policy_return-004 同时写着
+    「服饰、鞋靴、小家电…」和「食品出现变质…」，用户问帆布鞋，食品那条是纯噪声。
+    整段引用必然把它带进答案 —— 这就是"拼接无用信息"的最后一个来源。
+
+    用**本 chunk 内的相对阈值**（低于最高覆盖 60% 就砍），不用绝对阈值：
+    不同 chunk 的句子长短差很多，绝对阈值在长句富 chunk 上会一刀切太多。
+    一句话都不命中时原样返回，宁可多给也不要给空。
+    """
+    sents = [s for s in re.split(r"(?<=[。！？；])", text) if s.strip()]
+    if len(sents) <= 1:
+        return text
+
+    scored = [(len(set(content_terms(s)) & query_terms), s) for s in sents]
+    best = max(n for n, _ in scored)
+    if best == 0:
+        return text
+
+    kept = [s for n, s in scored if n >= max(1, best * 0.6)]
+    return "".join(kept) if kept else text
+
+
 def _offline_compose(state: State) -> tuple[str, list[str]]:
     """没有 LLM 时，用「工具事实 + 政策原文」拼一个可读答案。
 
@@ -252,8 +317,9 @@ def _offline_compose(state: State) -> tuple[str, list[str]]:
     这条 query 的 5 条召回里，3 条的覆盖率只有 0.375（改地址 / 食品 / 退款到账），
     却因为 rerank 分不算低被拼进了正文 —— 用户压根没问改地址。
     """
-    docs = [d for d in (state.get("reranked") or []) if _is_citable(d)][:MAX_CITE_DOCS]
+    docs = _citable_docs(state)
     facts = _facts_from_trace(state.get("agent_trace") or [])
+    q_terms = set(content_terms(state.get("normalized") or state.get("raw_input") or ""))
 
     parts: list[str] = []
     if facts:
@@ -261,13 +327,16 @@ def _offline_compose(state: State) -> tuple[str, list[str]]:
 
     citations: list[str] = []
     chosen: list[tuple[str, str]] = []
+    last_raw = ""
     for d in docs:
-        body = re.sub(r"^[一二三四五六七八九十百]+[、.．]\s*", "", d["text"]).strip()
-        body = re.sub(r"^问：.*?\n答：", "", body, flags=re.S).strip()
-        # 相邻资料内容高度重复时只留一条，避免答案里同一句话出现两遍
-        if chosen and difflib.SequenceMatcher(None, chosen[-1][1], body).ratio() > 0.6:
+        raw = re.sub(r"^[一二三四五六七八九十百]+[、.．]\s*", "", d["text"]).strip()
+        raw = re.sub(r"^问：.*?\n答：", "", raw, flags=re.S).strip()
+        # 去重要比**原文**，不能比裁剪后的文本：裁完两条不同政策都只剩一两句，
+        # 形状变像了会被误判为重复，白白少引一条（实测引用命中 0.557→0.543）。
+        if last_raw and difflib.SequenceMatcher(None, last_raw, raw).ratio() > 0.6:
             continue
-        chosen.append((d["chunk_id"], body))
+        last_raw = raw
+        chosen.append((d["chunk_id"], _clip_to_query(raw, q_terms)))
         if len(chosen) >= 2:
             break
 
@@ -377,6 +446,10 @@ MIN_CITE_COVERAGE = 0.5
 # 再干净的答案也只能拿 0.667。
 MAX_CITE_DOCS = 2
 
+# top1 与第二名的覆盖率至少拉这么开，才算"有明确相关文档"。
+# 低于这个值说明前几名在词面上打平，引哪条都是猜 —— 宁可只答工具事实。
+MIN_COVERAGE_GAP = 0.1
+
 
 def _is_citable(doc: dict) -> bool:
     """这条文档够不够格进答案、够不够格算进覆盖率分母。
@@ -454,13 +527,14 @@ def _evidence_text(state: State, cited: set[str]) -> str:
 
     工具事实必须算进来，否则多跳答案会因为「订单号不在政策原文里」
     被系统性扣分 —— 那不是幻觉，是两跳本来就该有的内容。
+
+    转成自然语言而不是塞 JSON：答案里写的是「已签收 8 天」，
+    JSON 里是 {"received_days": 8}，词面对不上，等于把正确内容判成幻觉。
     """
     parts = [d.get("text", "") for d in (state.get("reranked") or []) if d["chunk_id"] in cited]
-    for t in state.get("agent_trace") or []:
-        try:
-            parts.append(json.dumps(t.get("result") or {}, ensure_ascii=False))
-        except (TypeError, ValueError):
-            continue
+    facts = _facts_from_trace(state.get("agent_trace") or [])
+    if facts:
+        parts.append(facts)
     return " ".join(parts)
 
 
@@ -472,8 +546,11 @@ def _self_consistency(state: State, answer: str, cited: set[str]) -> float:
     便宜、离线可算、方向正确，但会把同义改写误判成不支撑。
     """
     terms = set(content_terms(answer))
-    if not terms or not cited:
+    if not terms:
         return 0.0
+    # 不要求一定有 cited：多跳问题的答案可能只靠工具事实支撑
+    # （「已签收 8 天，超出 7 天窗口」根本没有对应政策可引）。
+    # 要求 cited 非空会把这类正确答案判成 0 分。
     evidence = _evidence_text(state, cited)
     if not evidence:
         return 0.0
@@ -489,15 +566,20 @@ def gate(state: State) -> dict:
     top1 = docs[0].get("rerank_score", 0.0) if docs else 0.0
 
     # 初版代理指标：引用了多少条命中文档。
-    # 分母是「够格被引用的条数」，不是「召回了多少条」。
-    # 这两者差得很远：召回 5 条里有 3 条是噪声（覆盖率 0.375），
-    # 用 5 算分母会把「引用了全部该引的 2 条」判成 0.667，
+    # 分母是「该引几条」，不是「召回了多少条」—— 两者差得很远：
+    # 召回 5 条里可能 3 条是噪声，用 5 算分母会把「引全了该引的 2 条」判成 0.667，
     # 逼着系统去引用噪声凑分。
+    # 工具查到的事实也算一条证据：订单状态不来自文档，但它比文档更硬，
+    # 而且多跳问题里"没有相关政策可引"是常态，不该因此被判成没证据。
     # TODO(第 4 周): 换成逐句 NLI 校验，判断「引用是否真的支持该结论」。
     cites = set(re.findall(r"\[([a-zA-Z0-9_\-]+)\]", text))
-    citable = [d for d in docs if _is_citable(d)]
-    denom = min(MAX_CITE_DOCS, len(citable or docs))
-    coverage = min(1.0, len(cites) / denom) if denom else 0.0
+    tool_evidence = _tool_evidence(state)
+    citable = _citable_docs(state)
+    # 分母只由"该引几条"和"有没有工具事实"构成。
+    # 不能用 len(docs) 兜底：citable 为空恰恰是"没有一条该引"的信号，
+    # 兜底成 5 会把一句完全正确、只靠工具事实支撑的答案判成 0.333。
+    denom = min(MAX_CITE_DOCS, len(citable)) + tool_evidence
+    coverage = min(1.0, (len(cites) + tool_evidence) / denom) if denom else 0.0
 
     # 这两个因子曾写死为 1.0（合计权重 0.30），等于所有答案白送 0.30 分，
     # 让 0.75 的阈值实际只在衡量 0.45 的真实证据 —— 召回完全错误也能过闸门。
@@ -527,7 +609,10 @@ def gate(state: State) -> dict:
         hard_block = "answer_contains_money_promise"
     elif TIME_PROMISE_RE.search(text):
         hard_block = "answer_contains_time_promise"
-    elif risk in ("L0", "L1") and docs and not cites:
+    elif risk in ("L0", "L1") and docs and not cites and not tool_evidence:
+        # 这条规则防的是"无据可依地讲政策"。
+        # 但「已签收 8 天，超出 7 天窗口」这类答案是工具查出来的，
+        # 本来就没有对应的政策可引 —— 有工具事实时不该算无引用。
         hard_block = "answer_without_citation"
 
     if hard_block:
