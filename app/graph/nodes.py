@@ -548,7 +548,15 @@ def _retrieval_agreement(query: str, base_docs: list[dict], extra: str = "") -> 
     if not base_docs:
         return 0.0
     k = min(AGREE_TOP_N, len(base_docs))
-    base_set = {d["chunk_id"] for d in base_docs[:k]}
+    # 两边必须用同一套分数排序。base 进来时是 cross-encoder 排好的，
+    # 变体这一路为了省 2 次重排（每次约 1~2 秒）走启发式（use_cross=False），
+    # 所以 base 也要退回启发式分数排一遍，否则等于拿两种尺子量同一件事。
+    # 有 heuristic_score 说明重排器跑过，可以退；没有就直接用原顺序。
+    if base_docs[0].get("heuristic_score") is not None:
+        base_ranked = sorted(base_docs, key=lambda d: d["heuristic_score"], reverse=True)
+    else:
+        base_ranked = base_docs
+    base_set = {d["chunk_id"] for d in base_ranked[:k]}
 
     scores: list[float] = []
     for variant in _query_variants(query):
@@ -557,7 +565,7 @@ def _retrieval_agreement(query: str, base_docs: list[dict], extra: str = "") -> 
         # 变体若拿 BM25 原始 top-k，两条流水线的召回宽度不同，
         # Jaccard 会被系统性压到 0.2 左右 —— 那等于又换了个常数，
         # 多跳问题会因此 100% 卡在 agreement 这一项上。
-        vdocs = rerank(vq, get_index().search(vq, top_k=k * 2))
+        vdocs = rerank(vq, get_index().search(vq, top_k=k * 2), use_cross=False)
         ids = {d["chunk_id"] for d in vdocs[:k]}
         if ids:
             scores.append(len(base_set & ids) / len(base_set | ids))
@@ -666,10 +674,16 @@ def gate(state: State) -> dict:
 
     if hard_block:
         decision = "block"
-    elif confidence < config.GATE_THRESHOLD.get(risk, 0.65):
-        decision = "low"
     else:
-        decision = "pass"
+        # 阈值按分数尺度选：开了 cross-encoder 时 rerank_score 是 sigmoid(logit)，
+        # 分布和启发式那一套不同，用同一组阈值会系统性偏严（§41）。
+        scale = config.GATE_THRESHOLD
+        if docs and docs[0].get("cross_score") is not None:
+            scale = config.GATE_THRESHOLD_CROSS
+        if confidence < scale.get(risk, 0.65):
+            decision = "low"
+        else:
+            decision = "pass"
 
     return {
         "confidence": parts["total"],

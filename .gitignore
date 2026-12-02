@@ -16,3 +16,10 @@ mock/shop.db
 data/chunks.jsonl
 *.log
 .DS_Store
+
+# 模型文件（266MB / 1.1GB），不进 git。
+# clone 后跑一次 python scripts/download_model.py 补齐；
+# 没下也能启动，自动回落到启发式重排。
+models/
+# huggingface-hub 下载时留下的版本快照
+**/.cache/huggingface/

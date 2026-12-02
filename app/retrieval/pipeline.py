@@ -218,7 +218,7 @@ def hybrid_search(query: str, top_k: int | None = None, intent: str | None = Non
     return bm25_hits
 
 
-def rerank(query: str, docs: list[dict], top_k: int | None = None) -> list[dict]:
+def rerank(query: str, docs: list[dict], top_k: int | None = None, *, use_cross: bool = True) -> list[dict]:
     """重排。
 
     TODO(第 1 周末替换): bge-reranker-v2-m3 交叉编码，返回 calibrated score。
@@ -250,6 +250,31 @@ def rerank(query: str, docs: list[dict], top_k: int | None = None) -> list[dict]
     scored.sort(key=lambda d: d["rerank_score"], reverse=True)
     if not scored:
         return []
+
+    # cross-encoder 重排：把 top20 里"排不上去"的正确文档提上来。
+    #
+    # 为什么在这里切一刀而不是再加一路召回：BM25 top20 已经能召回 0.964，
+    # 漏的全在 top5 的截断上（§40）。重排解决"排得对"，召回解决"找得到"，
+    # 当前项目缺的是前者。
+    #
+    # rerank_score 直接换成 cross 分，不是"新加一个字段"：闸门的 top1 因子和
+    # agreement 的分差都读这一个字段，如果排序按 cross、打分还留旧值，
+    # 第 1 名和第 2 名算出来的分差会是负数，agreement 直接算错。
+    if use_cross and config.ENABLE_RERANKER:
+        from . import reranker
+
+        if reranker.available():
+            cross = reranker.score(query, [d.get("text", "") for d in scored])
+            if cross and len(cross) == len(scored):
+                for d, s in zip(scored, cross):
+                    d["cross_score"] = round(float(s), 4)
+                    d["heuristic_score"] = d["rerank_score"]
+                scored.sort(key=lambda d: d["cross_score"], reverse=True)
+                for d in scored:
+                    d["rerank_score"] = d["cross_score"]
+                # 不再做"相对 top1 的截断"：cross-encoder 的分本身可标定，
+                # 淘汰交给 OOV 闸门和置信度闸门，避免三重淘汰（§33 的教训）。
+                return scored[:top_k]
 
     # 相对阈值只做"排序截断"，不做"相关与否的裁决"。
     #

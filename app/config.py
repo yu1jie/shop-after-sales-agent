@@ -54,10 +54,36 @@ RRF_K = 60
 # 关掉它可以直接对照纯 BM25 的效果（ STUDY=VECTOR 0 对比实验用）。
 ENABLE_VECTOR = os.getenv("ENABLE_VECTOR", "1") not in ("0", "false", "False")
 
+# ── cross-encoder 重排（可选）──────────────────────────────────────────────
+# 为什么默认开：BM25 top20 能召回 0.964，top5 只有 0.764，瓶颈明确在排序（§40）。
+# 为什么可以默认开却不强制：模型文件不进 git，没下载时 available() 返回 False，
+#   自动回落到启发式重排，clone 下来照样能跑。
+# A/B 对比：ENABLE_RERANKER=0 走旧逻辑。
+ENABLE_RERANKER = os.getenv("ENABLE_RERANKER", "1") not in ("0", "false", "False")
+RERANKER_MODEL_DIR = os.getenv("RERANKER_MODEL_DIR", "models/bge-reranker-base")
+# 256 足够覆盖一条 policy 条款；512 会让 CPU 上的耗时翻倍，收益很小。
+RERANKER_MAX_LENGTH = int(os.getenv("RERANKER_MAX_LENGTH", 256))
+# 实测这台 12 核机器上 12 条候选：2 线程 1862ms / 4 线程 1173ms / 8 线程 791ms / 12 线程 1668ms。
+# 12 线程反而变慢 —— 线程数超过物理核一半后调度开销吃掉收益。
+RERANKER_THREADS = int(os.getenv("RERANKER_THREADS", 8))
+
 # 闸门：按风险等级分档（L2/L3 恒走人工，不参与打分）
 GATE_THRESHOLD = {
     "L0": float(os.getenv("GATE_L0", 0.65)),
     "L1": float(os.getenv("GATE_L1", 0.75)),
+    "L2": 9.99,
+    "L3": 9.99,
+}
+
+# 开了 cross-encoder 之后，rerank_score 从「0.6×BM25饱和分 + 0.4×覆盖率」换成
+# sigmoid(logit)，整体分布下移（平均置信度 0.526 → 0.502），原来按启发式分数
+# 标定的 0.65 会显得偏严。这两组阈值分别是两种分数尺度上标定出来的：
+#   启发式 0.65 → 拒答 0.883 / 误拒 0.164
+#   交叉编码 0.58 → 拒答 0.917 / 误拒 0.171 / 转人工 0.395
+# 不做成"全局降阈值"，是因为没下模型的人仍走启发式，那一档的标定不能被改坏。
+GATE_THRESHOLD_CROSS = {
+    "L0": float(os.getenv("GATE_L0_CROSS", 0.58)),
+    "L1": float(os.getenv("GATE_L1_CROSS", 0.68)),
     "L2": 9.99,
     "L3": 9.99,
 }

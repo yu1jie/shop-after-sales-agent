@@ -1,14 +1,20 @@
-# 核心
-fastapi>=0.110
-uvicorn[standard]>=0.27
-pydantic>=2.6
+# 核心 Web 服务
+fastapi>=0.110            # HTTP 框架：/chat、/tickets、/reviews 全部接口
+uvicorn[standard]>=0.27   # ASGI 服务器；[standard] 额外带上 uvloop / httptools
+pydantic>=2.6             # 请求/响应模型校验
 
 # 检索
-jieba>=0.42.1
-rank-bm25>=0.2.2
+jieba>=0.42.1             # 中文分词，BM25 建索引与查询共用
+rank-bm25>=0.2.2          # BM25 打分，稀疏检索主通道
+onnxruntime>=1.17         # cross-encoder 重排推理（只推理，不训练）
+tokenizers>=0.15          # XLM-R 分词器，给重排模型做 query-passage 配对
 
 # LLM（OpenAI 兼容接口，豆包/通义/DeepSeek 均可）
 openai>=1.30
 
 # 图编排（不装也能跑，build.py 会自动走顺序兜底）
 langgraph>=0.2.0
+
+# 说明：重排模型文件（models/bge-reranker-base，约 266MB）不在 git 里，
+# clone 后跑一次 `python scripts/download_model.py`。
+# 没下载也能启动——自动回落到启发式重排，只是 Recall 会低约 7 个点。

@@ -7,15 +7,31 @@ dependencies:
   - python=3.11
   - pip
   - pip:
-      - fastapi>=0.110
-      - uvicorn[standard]>=0.27
-      - pydantic>=2.6
-      - jieba>=0.42.1
-      - rank-bm25>=0.2.2
-      - openai>=1.30
-      - langgraph>=0.2.0
+      # ── Web 服务 ──────────────────────────────────────────────
+      - fastapi>=0.110            # HTTP 框架：/chat、/tickets、/reviews 全部接口
+      - uvicorn[standard]>=0.27   # ASGI 服务器，跑 FastAPI；[standard] 带 uvloop/httptools
+      - pydantic>=2.6             # 请求/响应模型校验，app/api/main.py 的 schema
 
-# 第 1 周接向量检索时，再按需追加（体积大，先不装）：
-#   - sentence-transformers>=2.7      # bge-m3 / bge-reranker
-#   - psycopg[binary]>=3.1            # pgvector
-#   - pgvector>=0.2.5
+      # ── 检索 ──────────────────────────────────────────────────
+      - jieba>=0.42.1             # 中文分词：BM25 建索引和查询都靠它切词
+      - rank-bm25>=0.2.2          # BM25 打分，稀疏检索主通道
+      - onnxruntime>=1.17         # 跑 cross-encoder 重排（不是训练框架，只是推理）
+      - tokenizers>=0.15          # XLM-R 分词器，配合 onnxruntime 做 query-passage 配对
+
+      # ── LLM / 编排 ────────────────────────────────────────────
+      - openai>=1.30              # OpenAI 兼容客户端，指向 MiMo 的 base_url
+      - langgraph>=0.2.0          # 状态图编排；不装也能跑，build.py 会走顺序兜底
+
+      # ── 模型下载（只跑一次，不进线上链路）────────────────────
+      - huggingface-hub>=0.23     # scripts/download_model.py 用；也可手动下载
+
+# ── 重排模型（不进 git，clone 后执行一次）────────────────────────
+#   python scripts/download_model.py
+#   约 266MB（int8 量化版），落到 models/bge-reranker-base/
+#   没下载也不影响启动：reranker.available() 返回 False，自动回落到启发式重排。
+#
+# 如果以后要接 bge-m3 做稠密向量（当前用纯 numpy 的 LSA，零依赖）：
+#   - torch                       # bge-m3 推理必需，CPU 版约 2GB
+#   - sentence-transformers       # 封装好的 encode() 接口
+#   - psycopg[binary]             # 换 pgvector 时用
+#   - pgvector
