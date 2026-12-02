@@ -246,8 +246,13 @@ def agent(state: State) -> dict:
 
 
 def _offline_compose(state: State) -> tuple[str, list[str]]:
-    """没有 LLM 时，用「工具事实 + 政策原文」拼一个可读答案。"""
-    docs = (state.get("reranked") or [])[:2]
+    """没有 LLM 时，用「工具事实 + 政策原文」拼一个可读答案。
+
+    只引用**够格**的文档：rerank 分高不代表该进答案。
+    这条 query 的 5 条召回里，3 条的覆盖率只有 0.375（改地址 / 食品 / 退款到账），
+    却因为 rerank 分不算低被拼进了正文 —— 用户压根没问改地址。
+    """
+    docs = [d for d in (state.get("reranked") or []) if _is_citable(d)][:MAX_CITE_DOCS]
     facts = _facts_from_trace(state.get("agent_trace") or [])
 
     parts: list[str] = []
@@ -358,6 +363,32 @@ _QUESTION_HINTS = ("吗", "怎么", "多久", "多少", "谁", "哪", "能不能
 # 再往后 BM25 就开始抖动（商品文档会随机挤进来）。
 AGREE_TOP_N = 3
 
+# 一条文档要"够格"进答案，实词覆盖率至少要这么高。
+# rerank 只保证"和 query 有点关系"，不保证"和这个问题相关"。
+# 实测这一档能切干净（数值取自 graph 内 normalize 之后的 query）：
+#   相关问题   cov 0.778 / 0.556
+#   无关问题   cov 0.444 / 0.333
+# 注意必须用 normalize 后的数值定阈值：拿原始 query 量出来是 0.375，
+# 但 normalize 会补词，噪声文档的覆盖率会一起涨到 0.444。
+MIN_CITE_COVERAGE = 0.5
+
+# 一个答案最多引几条。分母必须与这个上限一致 ——
+# 上限 2 条却拿 3 做分母，等于要求系统引用它根本不打算引的第 3 条，
+# 再干净的答案也只能拿 0.667。
+MAX_CITE_DOCS = 2
+
+
+def _is_citable(doc: dict) -> bool:
+    """这条文档够不够格进答案、够不够格算进覆盖率分母。
+
+    rerank 分 ≥ 0.9 的一律放行：SKU 精确直达走的是查表，
+    压根没有 term_coverage 字段（它不是检索出来的），
+    用覆盖率去卡它会把整类 SKU 问答全部误杀 —— 实测拦截率直接冲到 1.000。
+    """
+    if doc.get("rerank_score", 0.0) >= 0.9:
+        return True
+    return doc.get("term_coverage", 0.0) >= MIN_CITE_COVERAGE
+
 
 def _query_variants(query: str) -> list[str]:
     """派生措辞不同、语义相近的查询变体，用于检验检索是否稳定。"""
@@ -458,11 +489,15 @@ def gate(state: State) -> dict:
     top1 = docs[0].get("rerank_score", 0.0) if docs else 0.0
 
     # 初版代理指标：引用了多少条命中文档。
-    # 分母取 min(3, 命中文档数)：一个答案本来就不需要引用全部 5 条，
-    # 用全量做分母会让「答得越简洁分越低」，多跳问题会被误拦。
+    # 分母是「够格被引用的条数」，不是「召回了多少条」。
+    # 这两者差得很远：召回 5 条里有 3 条是噪声（覆盖率 0.375），
+    # 用 5 算分母会把「引用了全部该引的 2 条」判成 0.667，
+    # 逼着系统去引用噪声凑分。
     # TODO(第 4 周): 换成逐句 NLI 校验，判断「引用是否真的支持该结论」。
     cites = set(re.findall(r"\[([a-zA-Z0-9_\-]+)\]", text))
-    coverage = min(1.0, len(cites) / min(3, len(docs))) if docs else 0.0
+    citable = [d for d in docs if _is_citable(d)]
+    denom = min(MAX_CITE_DOCS, len(citable or docs))
+    coverage = min(1.0, len(cites) / denom) if denom else 0.0
 
     # 这两个因子曾写死为 1.0（合计权重 0.30），等于所有答案白送 0.30 分，
     # 让 0.75 的阈值实际只在衡量 0.45 的真实证据 —— 召回完全错误也能过闸门。
