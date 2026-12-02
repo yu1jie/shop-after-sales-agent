@@ -46,6 +46,10 @@ INTENT_RULES: list[tuple[str, list[str]]] = [
 
 NEED_ORDER_INTENTS = {"order_status", "logistics", "return_eligibility", "address_change", "invoice"}
 
+# 只问「几个点」但没有商品：税率不是全局值，必须按商品回答。
+# 关键词只收税率语义，别把「专票要什么资料」也卷进来。
+RATE_ASK_RE = re.compile(r"(税率|税点|几个点|多少点|百分之|个点|17\s*%)")
+
 # 只有带「第一人称订单指代」才算要查具体订单，否则按通用政策回答
 PERSONAL_REF = ("我这单", "我买的", "我买", "签收", "这个订单", "订单号",
                 "刚买", "上周买", "前几天买", "我的快递", "我的订单")
@@ -146,11 +150,21 @@ def classify(state: State) -> dict:
     if intent == "invoice" and (state.get("active_sku") or ORDER_NO_RE.search(text)):
         multi_hop = True
 
+    # 只问税率、又不给商品/订单：不能拿一条全局政策糊过去。
+    # 先看全店税率是否统一（统一就直接答），不统一就追问商品 —— 见 clarify_invoice_rate。
+    rate_needs_product = (
+        intent == "invoice"
+        and not state.get("active_sku")
+        and not ORDER_NO_RE.search(text)
+        and bool(RATE_ASK_RE.search(text))
+    )
+
     return {
         "intent": intent,
         "risk_level": risk,
         "needs_order": needs_order,
         "multi_hop": multi_hop,
+        "rate_needs_product": rate_needs_product,
         "identity_verified": state.get("identity_verified", False),
     }
 
@@ -256,6 +270,52 @@ def retrieve(state: State) -> dict:
         "retrieved": docs,
         "reranked": docs,
         "retrieval_extra": extra,
+    }
+
+
+def _invoice_rate_profile() -> list[int]:
+    """全店可开专票商品的税率集合（去重、升序）。
+
+    这个值决定「税率能不能通用回答」：只有一个值才敢直接答。
+    """
+    rows = db.rows("SELECT DISTINCT tax_rate FROM products WHERE invoice_special = 1 ORDER BY tax_rate")
+    return [int(r["tax_rate"]) for r in rows]
+
+
+def clarify_invoice_rate(state: State) -> dict:
+    """只问「专票几个点」但没给商品时的确定性回答。
+
+    为什么不能直接回一条比例：同一个店铺，食品 9%、服饰 13%，
+    随手挑一条就是错答案。所以先看全店税率是否唯一：
+        唯一   → 直接给这个税率（"通用就通用回答"）；
+        不唯一 → 追问商品编号/订单号，并给出区间做参考。
+
+    节点放在 retrieve 之后：检索照跑，Recall 仍然可测，
+    只是答案不再由 compose 生成，避免模型拿政策原文硬凑税率。
+    """
+    rates = _invoice_rate_profile()
+    text = state.get("normalized") or ""
+    lines: list[str] = []
+
+    if re.search(r"17\s*个?点|17\s*%", text):
+        lines.append("17% 不是现行专票税率。")
+
+    if len(rates) == 1:
+        lines.append(f"本店可开专票的商品统一按 {rates[0]}% 开具。")
+        lines.append("如需确认某件商品能否开专票，告诉我商品编号即可。")
+    else:
+        span = "、".join(f"{r}%" for r in rates)
+        lines.append("不同商品的专票税率不一样，需要先确认是哪件商品。")
+        lines.append("请告诉我商品编号（如 SKU-A001）或订单号，我帮您确认这一单。")
+        lines.append(f"参考：可开专票的商品现行税率为 {span}；代销、清仓、散装、赠品等仅支持电子普通发票。")
+
+    return {
+        "final_answer": "\n".join(lines),
+        "citations": [],
+        "confidence": 0.0,
+        "gate_decision": "low",
+        # main.py 用它把流式路由标成 clarify，避免前端显示「直接转人工」
+        "handoff_reason": "need_product",
     }
 
 

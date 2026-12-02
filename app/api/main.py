@@ -111,10 +111,15 @@ async def chat_stream(req: ChatRequest):
         # 前置：SQLite + BM25 + 规则，毫秒级，放线程里跑避免堵事件循环
         state = await asyncio.to_thread(pipeline.run_until_compose, payload)
 
-        # 前置已终结（转人工 / 需要补身份信息）：不调模型，直接吐固定话术
+        # 前置已终结（转人工 / 需要补身份信息 / 追问商品）：不调模型，直接吐固定话术
         if pipeline.has_terminal_answer(state):
+            # need_product 是「只问税率但没给商品」的追问，不是转人工。
+            # 前端 route=handoff 会打「直接转人工」角标，标错会把追问说成转人工。
+            terminal_route = (
+                "clarify" if state.get("handoff_reason") == "need_product" else "handoff"
+            )
             yield _sse({
-                "event": "start", "route": "handoff",
+                "event": "start", "route": terminal_route,
                 "gate": state.get("gate_decision"), "risk_level": state.get("risk_level"),
                 "ticket_id": state.get("ticket_id"),
             })
@@ -122,7 +127,7 @@ async def chat_stream(req: ChatRequest):
                 yield _sse({"delta": ch})
             meta = _summarize(state)
             meta.pop("answer", None)
-            meta["route"] = "handoff"
+            meta["route"] = terminal_route
             meta["ttft_ms"] = round((time.perf_counter() - t0) * 1000, 1)
             meta["total_ms"] = meta["ttft_ms"]
             yield _sse({"meta": meta})

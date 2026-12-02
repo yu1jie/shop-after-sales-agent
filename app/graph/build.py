@@ -22,6 +22,7 @@ def build_graph():
     graph.add_node("ask_info", nodes.ask_info)
     graph.add_node("retrieve", nodes.retrieve)
     graph.add_node("agent", nodes.agent)
+    graph.add_node("clarify", nodes.clarify_invoice_rate)
     graph.add_node("compose", nodes.compose)
     graph.add_node("gate", nodes.gate)
     graph.add_node("respond", nodes.respond)
@@ -37,8 +38,9 @@ def build_graph():
     graph.add_conditional_edges("verify_identity", routing.route_after_identity,
                                 {"retrieve": "retrieve", "ask_info": "ask_info"})
     graph.add_conditional_edges("retrieve", routing.route_after_retrieve,
-                                {"agent": "agent", "compose": "compose"})
+                                {"agent": "agent", "clarify": "clarify", "compose": "compose"})
     graph.add_edge("agent", "compose")
+    graph.add_edge("clarify", END)
     graph.add_edge("compose", "gate")
     graph.add_conditional_edges("gate", routing.route_after_gate,
                                 {"respond": "respond", "handoff": "handoff"})
@@ -74,8 +76,11 @@ def run_sequential(payload: dict[str, Any]) -> dict:
             return _finish(state, nodes.ask_info(state))
 
     _finish(state, nodes.retrieve(state))
-    if state.get("multi_hop"):
+    route = routing.route_after_retrieve(state)
+    if route == "agent":
         _finish(state, nodes.agent(state))
+    elif route == "clarify":
+        return _finish(state, nodes.clarify_invoice_rate(state))
 
     _finish(state, nodes.compose(state))
     _finish(state, nodes.gate(state))

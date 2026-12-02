@@ -23,6 +23,10 @@ def route_after_identity(state: State) -> str:
 
 
 def route_after_retrieve(state: State) -> str:
+    # 只问税率、没给商品：检索照跑（Recall 可测），但答案走确定性追问，
+    # 不让 compose 拿一条通用政策糊出一个税率。
+    if state.get("rate_needs_product"):
+        return "clarify"
     return "agent" if state.get("multi_hop") else "compose"
 
 

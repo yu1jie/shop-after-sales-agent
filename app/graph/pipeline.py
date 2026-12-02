@@ -50,8 +50,11 @@ def run_until_compose(payload: dict[str, Any]) -> dict:
             return _finish(state, nodes.ask_info(state))
 
     _finish(state, nodes.retrieve(state))
-    if routing.route_after_retrieve(state) == "agent":
+    route = routing.route_after_retrieve(state)
+    if route == "agent":
         _finish(state, nodes.agent(state))
+    elif route == "clarify":
+        return _finish(state, nodes.clarify_invoice_rate(state))
 
     return state
 

@@ -60,6 +60,8 @@ class State(TypedDict, total=False):
     risk_level: RiskLevel
     needs_order: bool
     multi_hop: bool
+    # 只问「专票几个点」但没给商品：税率按商品不同，不能瞎答，先追问商品
+    rate_needs_product: bool
     identity_verified: bool
     order_ctx: dict | None
 
