@@ -106,7 +106,7 @@ def _get_logistics(args: schemas.GetLogisticsArgs) -> dict:
 # ---------------------------------------------------------------- 售后资格
 
 # 库里 category 存的是英文枚举，直接塞进中文答案会变成「food 类目不支持…」。
-_CATEGORY_CN = {
+CATEGORY_CN = {
     "food": "食品",
     "shoes": "鞋靴",
     "apparel": "服饰",
@@ -148,7 +148,7 @@ def _check_return_eligibility(args: schemas.CheckReturnEligibilityArgs) -> dict:
             "reason": "category_not_supported",
             "rule_id": rule["rule_id"],
             "received_days": received_days,
-            "explain": f"{_CATEGORY_CN.get(category, category)}类商品不支持该退换类型",
+            "explain": f"{CATEGORY_CN.get(category, category)}类商品不支持该退换类型",
         }
 
     if received_days > rule["window_days"]:

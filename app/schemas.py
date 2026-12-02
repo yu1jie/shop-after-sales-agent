@@ -27,7 +27,10 @@ INTENTS: list[str] = [
 
 # 意图 → 检索时的 doc_type 过滤，减少跨域噪声
 INTENT_DOC_FILTER: dict[str, list[str] | None] = {
-    "return_policy": ["policy", "platform_rule"],
+    # return_policy 必须放开 faq：政策类问题最常见的问法恰恰写在 FAQ 里
+    # （「退款多久到账」「7 天无理由怎么算时间」）。只留 policy 会把这些
+    # 标准问题逼到「运费承担」「发票处理」这种词面相近但不相关的条款上。
+    "return_policy": ["policy", "platform_rule", "faq"],
     "return_eligibility": ["policy", "platform_rule", "faq"],
     "logistics": ["policy", "faq"],
     "order_status": ["faq"],
@@ -64,6 +67,11 @@ class State(TypedDict, total=False):
     sub_queries: list[str]
     retrieved: list[dict]
     reranked: list[dict]
+    # 检索时额外拼进去的词（订单类目 / 同义词扩展）。
+    # 必须在这里声明：LangGraph 只透传 TypedDict 里有的字段，
+    # 在节点里 return 一个没声明过的 key 会被**静默丢弃**，
+    # 下游 gate 拿不到它，agreement 就会用原句去比扩展后的检索结果。
+    retrieval_extra: str
 
     # 生成
     agent_trace: list[dict]

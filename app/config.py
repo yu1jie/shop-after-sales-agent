@@ -49,6 +49,10 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "")
 TOP_K_RETRIEVE = int(os.getenv("TOP_K_RETRIEVE", 20))
 TOP_K_RERANK = int(os.getenv("TOP_K_RERANK", 5))
 RRF_K = 60
+# 本地 LSA 向量检索开关。默认开：它是纯 numpy 的，离线可复现，
+# 不依赖外部 embedding 服务，所以没有"没配 key 就降级"的理由。
+# 关掉它可以直接对照纯 BM25 的效果（ STUDY=VECTOR 0 对比实验用）。
+ENABLE_VECTOR = os.getenv("ENABLE_VECTOR", "1") not in ("0", "false", "False")
 
 # 闸门：按风险等级分档（L2/L3 恒走人工，不参与打分）
 GATE_THRESHOLD = {

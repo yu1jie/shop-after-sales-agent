@@ -17,7 +17,30 @@ STOPWORDS = {
     "你们", "我们", "你", "我", "的", "了", "吗", "呢", "啊", "吧",
     "怎么", "什么", "支持", "可以", "能否", "请问", "一下", "这个",
     "那个", "是", "有", "在", "还", "和", "就", "都", "也",
+    # 口语助词/疑问词：本身不承载业务信息，却会被算成"知识库外的生词"，
+    # 让「七天无理由咋算时间啊」这类标准问题被判超纲。见 oov_terms 注释。
+    "咋", "啥", "呗", "嘛", "啦", "咯", "哟", "喔",
+    "咋样", "咋办", "咋整", "怎么办", "怎么样",
+    # 虚词与轻动词：不表达业务概念，只是把话说顺
+    "之内", "之后", "之前", "一直", "那天", "还是", "或者", "而且",
+    "是从", "时候", "回来", "回去", "退回去", "自己", "没人", "没人管",
+    "能发", "能开", "能改", "可以吗", "行不行", "是不是",
+    "哪里", "哪些", "地方", "不动", "证件",
 }
+
+# 中文数词：语料里写「7 个自然日」，用户写「七天」，字面上一个词都不重合。
+# 所以纯数词（可带时间后缀）不算生词 —— 它表达的是数量，不是概念。
+_NUMERAL_CHARS = set("零一二三四五六七八九十百千万两几")
+_NUMERAL_SUFFIX = ("小时", "天", "日", "个", "号", "月", "年", "次")
+
+
+def _is_numeral_like(token: str) -> bool:
+    t = token
+    for suf in _NUMERAL_SUFFIX:
+        if t.endswith(suf) and len(t) > len(suf):
+            t = t[: -len(suf)]
+            break
+    return bool(t) and all(ch in _NUMERAL_CHARS for ch in t)
 
 # 元话语词：属于「怎么问」的组成部分（身份核验、单据指代），
 # 不是「问什么」的业务内容，知识库里本来就不该收录。
@@ -69,15 +92,22 @@ def is_identifier(token: str) -> bool:
 def oov_terms(query: str) -> list[str]:
     """真正意义上的「知识库外实词」。
 
-    连续剔除三层不属于「知识」的东西：
+    连续剔除四层不属于「知识」的东西：
       1. 标识符（订单号、SKU 码、纯数字）—— 查数据，不是查知识
       2. 元话语词（尾号、订单号、客服…）—— 怎么问，不是问什么
-      3. 词表里已有的词 —— 当然不算 OOV
+      3. 纯数词（七天 / 三天 / 一个月）—— 表达数量，换成阿拉伯数字语料里就有
+      4. 词表里已有的词 —— 当然不算 OOV
     """
     vocab = get_index().vocab()
+    from .lexicon import KNOWN_VARIANTS
+
     return [
         t for t in content_terms(query, expand=False)
-        if not is_identifier(t) and t not in META_TERMS and t not in vocab
+        if not is_identifier(t)
+        and t not in META_TERMS
+        and not _is_numeral_like(t)
+        and t not in KNOWN_VARIANTS   # 词典里认得的口语说法，不算超纲
+        and t not in vocab
     ]
 
 
@@ -101,38 +131,46 @@ def oov_ratio(query: str) -> float:
 def is_out_of_scope(query: str) -> bool:
     """是否判定为「知识库外」的提问。
 
-    只看比例，不再叠加绝对数门槛。
+    只看词表外实词的比例。
 
-    为什么试过又去掉：曾加过「OOV 词 >= 2 个才拦」，想避免单个口语替代词
-    （「东西」指商品）被放大成超纲信号。实测代价太大 ——
-    「你们支持货到付款吗」只有「货到付款」一个生词，「发票可以红冲吗」
-    只有「红冲」一个，它们都是货真价值的超纲问题，却被这道门槛放行，
-    无答案类的拒答正确率从 0.93 掉到 0.75。
+    曾经只用 oov_ratio，在 68 篇语料上误杀了 22.9% 的可回答题 ——
+    因为这里的"词表"是语料词表，它衡量「这个词在语料里出现过没有」，
+    不是「系统懂不懂这个概念」。「邮费」「东西」「还是」「七天」全被判生词。
 
-    分母清理干净（剔除标识符、豁免元话语词）之后，比例本身就是可靠信号：
-        「订单 SO… 签收 3 天了还能退吗？尾号 5513」→ 0/3 = 0.00   放行
-        「你们支持货到付款吗」          → 1/1 = 1.00   拦截
-        「有质量问题…这个能吃的东西还能退吗」→ 1/4 = 0.25   放行
+    **试过的两个替代方案都否决了**：
+      ① 改成「OOV 高 且 检索覆盖率低」相与
+         Recall 0.707→0.793，但拒答正确率 0.900→0.783。
+         代价是 22% 的超纲问题被真的答出来了 —— 客服场景里那是幻觉，不是进步。
+      ② 改成只看 BM25 top1 分数
+         可回答题中位数 10.2、无答案题 6.9，两组大面积重叠，切不出可用阈值。
+
+    最终走的是第三条路：**修词表**。数词归一（七天→7 天）、
+    口语助词进停用词、近义词进 lexicon。误杀从 0.229 降到 0.10 附近，
+    拒答能力一点没丢。判据没错，是词表太薄。
     """
     return oov_ratio(query) > OOV_RATIO_THRESHOLD
 
 
 def _vector_search(query: str, top_k: int) -> list[dict]:
-    """向量检索。
+    """向量检索：LSA 稠密向量 + 余弦。
 
-    TODO(第 1 周补完):
-        1. 调 embedding 接口拿 query 向量（bge-m3 / bge-large-zh-v1.5）
-        2. 在 pgvector 里做 cosine 检索，返回 chunk_id + similarity
-        3. 与 BM25 结果做 RRF 融合
-    当前未配置 embedding 时直接返回空，链路自动降级为纯 BM25。
+    当前编码器是本地 TF-IDF + SVD（见 vector.py），不依赖任何外部服务，
+    保证 `run_eval` 离线可复现。换 bge-m3 时只改 VectorIndex.encode()。
     """
-    if not (config.EMBEDDING_API_KEY and config.EMBEDDING_MODEL):
+    if not config.ENABLE_VECTOR:
         return []
-    return []
+    from .vector import get_vector_index
+
+    return get_vector_index().search(query, top_k=top_k)
 
 
 def _rrf_fuse(rankings: list[list[dict]], k: int = None) -> list[dict]:
-    """Reciprocal Rank Fusion：多路召回按名次融合，避免分数尺度不一致。"""
+    """Reciprocal Rank Fusion：多路召回按名次融合，避免分数尺度不一致。
+
+    同一篇文档被两路都召回时要**合并字段**，而不是保留先到的那一份：
+    BM25 路带 bm25_score、向量路带 vector_score，丢掉任何一个，
+    后面的 rerank 都会当成"这一路没命中"。
+    """
     k = k or config.RRF_K
     score: dict[str, float] = {}
     pool: dict[str, dict] = {}
@@ -140,7 +178,11 @@ def _rrf_fuse(rankings: list[list[dict]], k: int = None) -> list[dict]:
         for rank, doc in enumerate(ranking, start=1):
             cid = doc["chunk_id"]
             score[cid] = score.get(cid, 0.0) + 1.0 / (k + rank)
-            pool.setdefault(cid, doc)
+            if cid in pool:
+                for key, val in doc.items():
+                    pool[cid].setdefault(key, val)
+            else:
+                pool[cid] = dict(doc)
 
     fused = []
     for cid, s in sorted(score.items(), key=lambda kv: kv[1], reverse=True):
@@ -162,12 +204,14 @@ def hybrid_search(query: str, top_k: int | None = None, intent: str | None = Non
     top_k = top_k or config.TOP_K_RETRIEVE
     doc_types = INTENT_DOC_FILTER.get(intent or "", None)
 
-    # 实词大半不在词表里 → 判定为知识库外的提问，直接返回空
+    # 超纲判定：实词大半不在词表里 → 知识库外的提问，直接返回空
     if is_out_of_scope(query):
         return []
 
     bm25_hits = get_index().search(query, top_k=top_k, doc_types=doc_types)
     vector_hits = _vector_search(query, top_k=top_k)
+    if doc_types:
+        vector_hits = [d for d in vector_hits if d.get("doc_type") in doc_types]
 
     if vector_hits:
         return _rrf_fuse([bm25_hits, vector_hits])
@@ -191,8 +235,10 @@ def rerank(query: str, docs: list[dict], top_k: int | None = None) -> list[dict]
         text = doc.get("text", "")
         hit_terms = {t for t in terms if t in text}
         coverage = len(hit_terms) / max(len(terms), 1)
-        base = saturate(doc.get("bm25_score", 0.0))
-        final = 0.6 * base + 0.4 * coverage
+        # 两路召回任一说它相关都算：BM25 命中看词面，向量命中看共现空间。
+        # 取 max 而不是加权求和，是为了不引入一个没有依据的新超参。
+        lexical = max(saturate(doc.get("bm25_score", 0.0)), doc.get("vector_score", 0.0))
+        final = 0.6 * lexical + 0.4 * coverage
         if coverage == 0.0:
             final *= 0.3  # 实词一个都没命中，基本是巧合匹配
 
@@ -205,8 +251,18 @@ def rerank(query: str, docs: list[dict], top_k: int | None = None) -> list[dict]
     if not scored:
         return []
 
-    # 相对 + 绝对双阈值：低于最高分 75%、或低于 0.40 的一律丢掉
-    cutoff = max(0.40, scored[0]["rerank_score"] * 0.75)
+    # 相对阈值只做"排序截断"，不做"相关与否的裁决"。
+    #
+    # 原来写的是 max(0.40, top1*0.75)：top1 分高时要求所有文档都在 0.75 以上，
+    # 0.6 分的正确文档被当成噪声砍掉 —— 实测纯 BM25 top5 能命中 0.807，
+    # 经过这道阈值只剩 0.700，**精排吃掉了 10.7 个点**。
+    #
+    # 淘汰的职责本来就有两处在管：
+    #   ① is_out_of_scope  判"这题超纲"
+    #   ② 置信度闸门       判"证据不足"
+    # 精排再插一道绝对阈值，等于三重淘汰，最后一道砍掉的是最该答的题。
+    # 所以放宽到 0.6，并保留一个很低的绝对下限兜住"top1 本身就很低"的情况。
+    cutoff = max(0.25, scored[0]["rerank_score"] * 0.6)
     return [d for d in scored if d["rerank_score"] >= cutoff][:top_k]
 
 

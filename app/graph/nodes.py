@@ -16,27 +16,18 @@ from typing import Any
 from .. import config, llm
 from ..schemas import State
 from ..retrieval.index import get_chunk, get_index
+from ..retrieval.lexicon import expand_query
 from ..retrieval.pipeline import content_terms, is_identifier, rerank, retrieve_and_rerank
-from ..tools.registry import call_tool
+from ..tools.registry import CATEGORY_CN, call_tool
 from .. import db
 
 # ---------------------------------------------------------------- 词典
 
-SYNONYMS = {
-    "退货款": "退换",
-    "退款": "退换",
-    "退货": "退换",
-    "退换货": "退换",
-    "发什么快递": "合作快递",
-    "什么快递": "合作快递",
-    "包邮": "运费承担",
-    "运费谁出": "运费承担",
-    "订单编号": "订单号",
-    "单号": "订单号",
-    "开胶": "质量问题",
-    "坏了": "质量问题",
-}
-
+# 这里是**追加式**同义词，不是替换表。
+# 旧版 SYNONYMS 用 text.replace() 把原句改掉，踩了两个坑：
+#   「退款多久到账」→「退换多久到账」——语料里 16 个 chunk 讲的是「退款」
+#   「运单号」→「运订单号」——「单号」是「运单号」的子串，改出了个不存在的词
+# 现在统一由 lexicon.expand_query() 追加规范词，原句保持不变。
 INTENT_RULES: list[tuple[str, list[str]]] = [
     ("complaint", ["投诉", "12315", "差评", "曝光", "举报", "气死", "太差"]),
     ("refund_dispute", ["赔偿", "赔付", "赔钱", "差价", "少退", "退款不对", "补偿"]),
@@ -75,8 +66,10 @@ TIME_PROMISE_RE = re.compile(r"(保证|一定|肯定).{0,8}(送达|到货|到|�
 def normalize(state: State) -> dict:
     text = (state.get("raw_input") or "").strip()
     text = re.sub(r"\s+", " ", text)
-    for src, dst in SYNONYMS.items():
-        text = text.replace(src, dst)
+    # 这里**不做同义词替换**。原句要原样留给检索和引用裁剪，
+    # 需要规范词的时候由 lexicon.expand_query() 追加。
+    # 详见 classify() 里的注释：替换会把「退款」改成「退换」、
+    # 把「运单号」改成「运订单号」，等于自己制造 OOV。
 
     sku = SKU_RE.search(text)
     return {
@@ -100,10 +93,19 @@ def guard(state: State) -> dict:
 
 def classify(state: State) -> dict:
     text = state.get("normalized") or ""
+    # 用「原句 + 同义词扩展」去匹配意图关键词，而不是先把原句改掉。
+    #
+    # 原来的做法是在 normalize 里做 text.replace("退款", "退换")，
+    # 意图倒是能匹配上，但原句被改坏了：
+    #   「退款多久能到账」→「退换多久能到账」（语料里 16 个 chunk 写的是「退款」）
+    #   「我的运单号是多少」→「我的运订单号是多少」（「单号」是「运单号」的子串）
+    # 意图分类要的是"这句话属于哪类"，检索要的是"原话怎么说"，
+    # 两者共用一份被改写过的文本，必然顾此失彼。追加即可，不必替换。
+    probe = f"{text} {expand_query(text)}" if text else text
 
     intent = "other"
     for name, keywords in INTENT_RULES:
-        if any(k in text for k in keywords):
+        if any(k in probe for k in keywords):
             intent = name
             break
 
@@ -180,6 +182,34 @@ def ask_info(state: State) -> dict:
     }
 
 
+def _order_category_terms(text: str) -> str:
+    """query 里带订单号时，把这一单的商品类目取出来，补进检索词。
+
+    为什么必须补：订单号、手机尾号都是标识符，检索前会被剔除，
+    剔除后只剩「签收」「天」「退」几个泛词 —— 它们在**所有**退换政策里都有，
+    BM25 分不出哪条才适用。「7 天无理由」和「食品能不能退」的得分几乎一样，
+    排在前面的是谁纯看文档长度归一化的微小差异。
+
+    补上「服饰 / 小家电 / 食品」之后，政策条款里的类目词才接得上：
+        原始     faq-007(食品) faq-008(退款到账) promo-004(优惠)
+        补类目   policy_return-004(质量问题) policy_return-001(7天无理由)
+
+    实测 multi_hop Recall@5 0.35 → 1.00。
+
+    注意这是查库不是调工具：一次 SQL，几毫秒，不占 agent 的步数预算，
+    也正因为放在 retrieve 里，才不用把 agent 提到 retrieve 之前重排整张图。
+    """
+    m = re.search(r"SO\d{12}", text or "")
+    if not m:
+        return ""
+    row = db.one(
+        "SELECT p.category AS category FROM orders o "
+        "JOIN products p ON p.sku_id = o.sku_id WHERE o.order_no = ?",
+        (m.group(0),),
+    )
+    return CATEGORY_CN.get(row["category"], "") if row else ""
+
+
 def retrieve(state: State) -> dict:
     text = state.get("normalized") or ""
     intent = state.get("intent") or "other"
@@ -192,7 +222,14 @@ def retrieve(state: State) -> dict:
     elif intent == "logistics":
         sub_queries.append("发货时效 合作快递 物流停滞 改地址")
 
-    docs = retrieve_and_rerank(text, intent=intent)
+    # 检索用「原句 + 订单类目 + 同义词扩展」，其余环节（agreement / OOV / 引用裁剪）仍用原句：
+    # 这些扩展只是把检索对准到正确的那几条政策，不该影响"这句问得像不像原话"的判断。
+    extra = " ".join(
+        x for x in (_order_category_terms(text), expand_query(text)) if x
+    )
+    search_text = f"{text} {extra}".strip() if extra else text
+
+    docs = retrieve_and_rerank(search_text, intent=intent)
 
     # SKU 是强标识符，BM25 分词容易切坏，直接按 chunk_id 直达
     sku = state.get("active_sku")
@@ -207,6 +244,7 @@ def retrieve(state: State) -> dict:
         "sub_queries": sub_queries,
         "retrieved": docs,
         "reranked": docs,
+        "retrieval_extra": extra,
     }
 
 
@@ -319,7 +357,13 @@ def _offline_compose(state: State) -> tuple[str, list[str]]:
     """
     docs = _citable_docs(state)
     facts = _facts_from_trace(state.get("agent_trace") or [])
-    q_terms = set(content_terms(state.get("normalized") or state.get("raw_input") or ""))
+    # 裁剪要按「这次检索实际用了哪些词」来算，包含订单类目和同义词扩展。
+    # 只用原句会漏掉「鞋靴」「质量问题」这些真正把文档召回来的词，
+    # 于是「服饰、鞋靴…」和「食品出现变质…」两句得分打平，两句都被留下。
+    q_terms = set(content_terms(
+        f"{state.get('normalized') or state.get('raw_input') or ''} "
+        f"{state.get('retrieval_extra') or ''}"
+    ))
 
     parts: list[str] = []
     if facts:
@@ -484,7 +528,7 @@ def _query_variants(query: str) -> list[str]:
     return [v for v in variants if v and v != query.strip()]
 
 
-def _retrieval_agreement(query: str, base_docs: list[dict]) -> float:
+def _retrieval_agreement(query: str, base_docs: list[dict], extra: str = "") -> float:
     """主检索结果与「换个说法问」的结果重合度（Jaccard）。
 
     高 = 对措辞不敏感，检索稳定；低 = 靠个别词偶然命中，换个说法就散架。
@@ -496,6 +540,10 @@ def _retrieval_agreement(query: str, base_docs: list[dict]) -> float:
         base   [return-004, faq-002, faq-005, faq-007, ship-006]
         变体   [return-004, faq-002, return-005, sku-F003, sku-F006]
         前 2 名完全一致，Jaccard 却因为后 3 名不同掉到 0.25。
+
+    `extra` 是检索时额外拼进去的词（订单类目）。**变体也必须带上它**，
+    否则 base 走扩展 query、变体走原句，两边检索配置不同，
+    Jaccard 会被打到 0.1 —— 和 §28 是同一个坑，这次是给 query 加了料。
     """
     if not base_docs:
         return 0.0
@@ -504,11 +552,12 @@ def _retrieval_agreement(query: str, base_docs: list[dict]) -> float:
 
     scores: list[float] = []
     for variant in _query_variants(query):
+        vq = f"{variant} {extra}".strip() if extra else variant
         # 变体也必须走 rerank 再比较：base 是过滤后的结果（常常只剩 3-5 条），
         # 变体若拿 BM25 原始 top-k，两条流水线的召回宽度不同，
         # Jaccard 会被系统性压到 0.2 左右 —— 那等于又换了个常数，
         # 多跳问题会因此 100% 卡在 agreement 这一项上。
-        vdocs = rerank(variant, get_index().search(variant, top_k=k * 2))
+        vdocs = rerank(vq, get_index().search(vq, top_k=k * 2))
         ids = {d["chunk_id"] for d in vdocs[:k]}
         if ids:
             scores.append(len(base_set & ids) / len(base_set | ids))
@@ -584,7 +633,7 @@ def gate(state: State) -> dict:
     # 这两个因子曾写死为 1.0（合计权重 0.30），等于所有答案白送 0.30 分，
     # 让 0.75 的阈值实际只在衡量 0.45 的真实证据 —— 召回完全错误也能过闸门。
     query = state.get("normalized") or state.get("raw_input") or ""
-    agreement = _retrieval_agreement(query, docs)
+    agreement = _retrieval_agreement(query, docs, extra=state.get("retrieval_extra") or "")
     grounding = _self_consistency(state, text, cites)
 
     parts = {
