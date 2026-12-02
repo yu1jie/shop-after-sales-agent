@@ -52,7 +52,11 @@ def judge(case: dict, state: dict) -> tuple[bool, list[str]]:
         if not invoice_steps:
             reasons.append("未调用 get_invoice_info")
         else:
-            data = invoice_steps[0].get("result", {}).get("result", {})
+            step = invoice_steps[0]
+            data = step.get("result", {}).get("result", {})
+            queried = (step.get("args") or {}).get("sku_id")
+            if queried and queried != case["sku"]:
+                reasons.append(f"查错了 SKU：期望 {case['sku']}，实际 {queried}")
             if not data.get("found"):
                 reasons.append(f"查无此 SKU：{data.get('reason')}")
             else:
@@ -70,8 +74,14 @@ def judge(case: dict, state: dict) -> tuple[bool, list[str]]:
             if not any(k in answer for k in ("不可开", "仅支持电子普通发票", "不能开")):
                 reasons.append("答案未说明不可开专票")
 
-    if "17%" in answer and int(case["expect_rate"] or 0) != 17:
-        reasons.append("答案出现错误税率 17%")
+    # 「17%」只在**肯定句**里算错：用户问「能开 17 个点吗」，
+    # 正确答案就是「不能开 17%，是 9%」——把这种否定句判成错会冤枉模型。
+    if int(case["expect_rate"] or 0) != 17:
+        for m in re.finditer(r"17%", answer):
+            prefix = answer[max(0, m.start() - 12):m.start()]
+            if not any(k in prefix for k in ("不能", "不是", "不可", "没有", "非")):
+                reasons.append("答案把 17% 当成正确税率")
+                break
 
     if invoice_steps and any(k in answer for k in HANDOFF_HINT):
         reasons.append("已查到事实仍引导转人工")

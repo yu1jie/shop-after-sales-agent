@@ -12,3 +12,5 @@
 {"id": "INV012", "query": "专票多久能开出来", "sku": null, "expect_special": null, "expect_rate": null, "category": "policy_invoice", "note": "3 个工作日"}
 {"id": "INV013", "query": "普通发票怎么开", "sku": null, "expect_special": null, "expect_rate": null, "category": "policy_invoice", "note": "电子普票，备注抬头税号"}
 {"id": "INV014", "query": "退换货之后发票怎么处理", "sku": null, "expect_special": null, "expect_rate": null, "category": "policy_invoice", "note": "冲红 / 红字信息表"}
+{"id": "INV015", "query": "订单 SO202610010095 尾号 6620 这单能开专票吗", "sku": "SKU-S004", "expect_special": true, "expect_rate": 13, "category": "order_invoice", "note": "只给订单号，核身份后查 SKU"}
+{"id": "INV016", "query": "订单 SO202610100097 尾号 9902 能开专票吗", "sku": "SKU-F003", "expect_special": false, "expect_rate": 0, "category": "order_invoice", "note": "订单指向不可开专票的 SKU"}

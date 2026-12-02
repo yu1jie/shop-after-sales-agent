@@ -44,7 +44,7 @@ INTENT_RULES: list[tuple[str, list[str]]] = [
     ("promo", ["优惠", "券", "满减", "便宜", "折扣", "活动", "保价"]),
 ]
 
-NEED_ORDER_INTENTS = {"order_status", "logistics", "return_eligibility", "address_change"}
+NEED_ORDER_INTENTS = {"order_status", "logistics", "return_eligibility", "address_change", "invoice"}
 
 # 只有带「第一人称订单指代」才算要查具体订单，否则按通用政策回答
 PERSONAL_REF = ("我这单", "我买的", "我买", "签收", "这个订单", "订单号",
@@ -139,10 +139,11 @@ def classify(state: State) -> dict:
     # 用户说签收 3 天、库里实际 7 天，系统照着用户的说法就答了。
     multi_hop = intent == "return_eligibility" and needs_order
 
-    # 发票也属于「结构 + 政策」两跳：能开几个点要查商品主数据，
-    # 开票流程（要哪些证件、多久开出来）要查政策。
-    # 只有带 SKU 时才需要查表；不带 SKU 就是纯政策问题，单跳即可。
-    if intent == "invoice" and state.get("active_sku"):
+    # 发票也属于「商品事实 + 政策」两跳：
+    #   带 SKU  → 直接查商品主数据；
+    #   只带订单号 → 先核身份拿 order_ctx.sku_id，再查同一张表。
+    # 两者都没有才是纯政策问题（怎么开、要什么资料），单跳即可。
+    if intent == "invoice" and (state.get("active_sku") or ORDER_NO_RE.search(text)):
         multi_hop = True
 
     return {
@@ -168,6 +169,10 @@ def verify_identity(state: State) -> dict:
     })
 
     if result["ok"] and result["result"].get("found"):
+        # 注意：这里**不要**顺手把 active_sku 改成订单里的 sku。
+        # 试过：查完订单回填 active_sku，retrieve() 会把它当"用户指定 SKU"走查表直达，
+        # 于是退换类问题的 top5 里塞进商品 chunk，挤掉政策原文，
+        # 引用命中 0.800 → 0.736。订单里的 sku 只在 agent() 里用，不要流进检索。
         return {"identity_verified": True, "order_ctx": result["result"]}
     return {"identity_verified": False}
 
@@ -287,8 +292,8 @@ def agent(state: State) -> dict:
         trace.append({"tool": "get_logistics", "args": {}, "result": result})
 
     # 发票：能不能开专票、几个点，取决于**这个商品**，不是店铺政策。
-    # 有 SKU 才查表；没有 SKU 就走 kb_search 讲通用流程（要哪些证件、多久开出来）。
-    sku = state.get("active_sku")
+    # 两条入口都覆盖：用户直接报 SKU，或先给订单号（核完身份后 order_ctx 带 sku_id）。
+    sku = state.get("active_sku") or order.get("sku_id")
     if state.get("intent") == "invoice" and sku and len(trace) < config.MAX_AGENT_STEPS:
         result = call_tool("get_invoice_info", {"sku_id": sku})
         trace.append({"tool": "get_invoice_info", "args": {"sku_id": sku}, "result": result})
