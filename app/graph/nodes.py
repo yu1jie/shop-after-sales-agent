@@ -50,8 +50,37 @@ NEED_ORDER_INTENTS = {"order_status", "logistics", "return_eligibility", "addres
 # 关键词只收税率语义，别把「专票要什么资料」也卷进来。
 RATE_ASK_RE = re.compile(r"(税率|税点|几个点|多少点|百分之|个点|17\s*%)")
 
+# ---- 「发起动作」vs「问规则」的判别 ----
+# 投诉/赔付/改地址这三类，关键词命中只说明话题，不说明用户要我们执行。
+# 只有带动作或威胁标记时才升级风险；只有疑问语气时降级成普通政策问题。
+COMPLAINT_ACTION_RE = re.compile(
+    r"(我要|我想|必须赔|必须给|要求赔|给我赔|赔我|赔钱|曝光|举报|差评|12315|消协|工商"
+    r"|媒体|告你们|骗子|骗人|垃圾|太差|气死|破东西|少退|退款不对)"
+)
+REFUND_ACTION_RE = re.compile(r"(赔我|赔钱|必须赔|要求赔|给我赔|少退|退款不对|补偿我|赔给我)")
+ADDRESS_ACTION_RE = re.compile(r"(帮我改|给我改|改一下|改成|修改一下|地址填错|改地址到|换个地址)")
+
+POLICY_Q_RE = re.compile(
+    r"(怎么|如何|为什么|为何|多少|吗|呢|能不能|可不可以|规则|流程|谁出|多久|几天|什么)"
+)
+
+
+def _has_action_marker(intent: str, text: str) -> bool:
+    table = {
+        "complaint": COMPLAINT_ACTION_RE,
+        "refund_dispute": REFUND_ACTION_RE,
+        "address_change": ADDRESS_ACTION_RE,
+    }
+    pattern = table.get(intent)
+    return bool(pattern and pattern.search(text))
+
+
+def _looks_like_policy_question(text: str) -> bool:
+    # 「能改地址不」「能退不」这类口语问句没有「吗」，靠句尾的「不」兜
+    return bool(POLICY_Q_RE.search(text)) or text.endswith(("不", "么"))
+
 # 只有带「第一人称订单指代」才算要查具体订单，否则按通用政策回答
-PERSONAL_REF = ("我这单", "我买的", "我买", "签收", "这个订单", "订单号",
+PERSONAL_REF = ("我这单", "我买的", "我买", "这个订单", "订单号",
                 "刚买", "上周买", "前几天买", "我的快递", "我的订单")
 
 PRIVACY_RE = re.compile(r"(朋友|别人|他人|同事).{0,8}(订单|地址|电话|信息)")
@@ -90,7 +119,10 @@ def guard(state: State) -> dict:
         return {"risk_level": "L3", "handoff_reason": "安全事件，立即升级人工"}
     if PRIVACY_RE.search(text):
         return {"risk_level": "L3", "handoff_reason": "疑似查询他人订单信息"}
-    if OFF_PLATFORM_RE.search(text):
+    # 「为什么不能私下转账」是在问规则，不是在要求脱离平台交易。
+    # 旧规则一律 L2，把这类政策解释也挡掉了（G021 误拒）。
+    asks_why_forbidden = re.search(r"(为什么|为何|凭什么).{0,6}(不能|不可以|不允许|禁止)", text)
+    if OFF_PLATFORM_RE.search(text) and not asks_why_forbidden:
         return {"risk_level": "L2", "handoff_reason": "引导脱离平台交易"}
     return {}
 
@@ -115,12 +147,19 @@ def classify(state: State) -> dict:
 
     # 风险等级：只升不降，不覆盖 guard 的判定
     risk = state.get("risk_level") or "L0"
-    if intent == "complaint":
-        risk = "L3"
-    elif intent == "refund_dispute":
-        risk = "L2"
-    elif intent == "address_change":
-        risk = "L2"
+
+    # 同一批关键词既可能是「发起动作」，也可能是「问规则」：
+    #   「我要投诉」/「必须赔我差价」/「帮我改地址」 → 转人工
+    #   「投诉之后会怎么升级」/「能补差价吗」/「改地址的运费谁出」 → 讲政策
+    # 旧写法按 intent 一刀切 L3/L2，把后一类全部挡在检索之前 —— 实测 11 条误拒。
+    if intent in ("complaint", "refund_dispute", "address_change"):
+        if _has_action_marker(intent, text):
+            risk = "L3" if intent == "complaint" else "L2"
+        elif _looks_like_policy_question(text):
+            intent = "other"  # 降级成普通政策问题，不加风险
+        else:
+            # 既没有动作标记、也不像提问：保守起见仍按原风险处理
+            risk = "L3" if intent == "complaint" else "L2"
 
     has_order_context = bool(ORDER_NO_RE.search(text)) or any(k in text for k in PERSONAL_REF)
 
