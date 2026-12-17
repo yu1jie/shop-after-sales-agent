@@ -1,4 +1,4 @@
-"""SQLite 访问层。初版用标准库，生产环境换 asyncpg / SQLAlchemy 只改这一层。"""
+"""SQLite 访问层。"""
 from __future__ import annotations
 
 import sqlite3
@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from typing import Any, Iterable
 
 from . import config
-
 
 @contextmanager
 def connect():
@@ -21,17 +20,13 @@ def connect():
     finally:
         conn.close()
 
-
 def rows(sql: str, params: Iterable[Any] = ()) -> list[dict]:
     with connect() as conn:
-        cur = conn.execute(sql, tuple(params))
-        return [dict(r) for r in cur.fetchall()]
-
+        return [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
 
 def one(sql: str, params: Iterable[Any] = ()) -> dict | None:
     result = rows(sql, params)
     return result[0] if result else None
-
 
 def execute(sql: str, params: Iterable[Any] = ()) -> int:
     with connect() as conn:

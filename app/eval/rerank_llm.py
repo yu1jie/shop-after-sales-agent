@@ -1,16 +1,6 @@
-"""LLM 重排实验：验证「top20 -> top5」的排序损失能不能靠大模型补回来。
+"""LLM 重排实验：用 mimo-flash 从 top20 挑 5 条，标定排序天花板（离线实验，不接线上）。
 
-背景（v0.8 实测）：
-    BM25 + 同义词扩展 在 top20 上召回 0.964，但 top5 只有 0.764。
-    正确文档已经在候选池里，只是排在第 6~20 名被截掉了。
-    本脚本让 mimo-flash 从 top20 里挑 5 条，看 Recall@5 能到多少。
-
-用法：
-    python -m app.eval.rerank_llm            # 全量 140 条
-    python -m app.eval.rerank_llm --limit 30  # 抽样快速验证
-
-注意：这是**离线评测实验**，不接进线上链路。
-      LLM 重排每次多 2~4 秒，客服场景不能接受，只用来标定「排序天花板」。
+用法：python -m app.eval.rerank_llm [--limit 30] [--cands 20]
 """
 from __future__ import annotations
 
@@ -40,27 +30,22 @@ PROMPT = """你是电商售后客服的检索重排器。
 只输出 JSON，不要解释：
 {{"top5": ["chunk_id1", "chunk_id2", "chunk_id3", "chunk_id4", "chunk_id5"]}}"""
 
-
 def _format_cands(docs: list[dict], snippet: int = 110) -> str:
-    lines = []
-    for i, d in enumerate(docs, 1):
-        text = (d.get("text") or "").replace("\n", " ")[:snippet]
-        lines.append(f"[{i}] {d['chunk_id']} | {d.get('title', '')} | {text}")
-    return "\n".join(lines)
-
+    return "\n".join(
+        f"[{i}] {d['chunk_id']} | {d.get('title', '')} | {(d.get('text') or '').replace(chr(10), ' ')[:snippet]}"
+        for i, d in enumerate(docs, 1)
+    )
 
 def _llm_rerank(query: str, docs: list[dict]) -> list[str]:
     msg = [{"role": "user", "content": PROMPT.format(
         query=query, n=len(docs), cands=_format_cands(docs))}]
-    # max_tokens 不能给小：mimo-flash 即使关掉 thinking，也会在内部消耗约 270 个
-    # 推理 token（实测 completion_tokens 299、正文只占 30）。给 300 会被截成空串。
+    # max_tokens 必须给足：mimo-flash 即使关 thinking 也要消耗约 270 推理 token
     out = llm.chat_json(msg, model=config.LLM_MODEL_SMALL, max_tokens=600)
     if not out:
         return []
-    ids = out.get("top5") or out.get("ids") or []
     valid = {d["chunk_id"] for d in docs}
+    ids = out.get("top5") or out.get("ids") or []
     return [i for i in ids if i in valid][:5]
-
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -77,27 +62,23 @@ def main() -> int:
     if args.limit:
         ans = ans[: args.limit]
 
-    base_hit = llm_hit = 0
-    detail = []
-
     def work(r: dict) -> tuple[bool, bool, list[str]]:
         q = r["query"] + " " + expand_query(r["query"])
-        cands = hybrid_search(q, top_k=config.TOP_K_RETRIEVE, intent=r.get("intent"))
-        cands = rerank(q, cands, top_k=args.cands)
+        cands = rerank(q, hybrid_search(q, top_k=config.TOP_K_RETRIEVE, intent=r.get("intent")),
+                       top_k=args.cands)
         gold = set(r["expected_docs"])
-
         base5 = [d["chunk_id"] for d in cands[:5]]
-        picked = _llm_rerank(r["query"], cands) or base5  # 解析失败就回退词面重排，模拟线上兜底
+        picked = _llm_rerank(r["query"], cands) or base5  # 解析失败回退词面重排
         return bool(set(base5) & gold), bool(set(picked) & gold), picked
 
+    base_hit = llm_hit = 0
+    detail = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         for r, (b, m, picked) in zip(ans, pool.map(work, ans)):
             base_hit += b
             llm_hit += m
-            if m and not b:
-                detail.append(("LLM 救回", r["id"], r["category"], r["query"][:26], picked[:2]))
-            elif b and not m:
-                detail.append(("LLM 弄丢", r["id"], r["category"], r["query"][:26], picked[:2]))
+            if m != b:
+                detail.append(("LLM 救回" if m else "LLM 弄丢", r["id"], r["category"], r["query"][:26], picked[:2]))
 
     n = len(ans)
     print(f"\n样本 {n} 条 | 候选深度 {args.cands}")
@@ -108,7 +89,6 @@ def main() -> int:
     for tag, gid, cat, q, picked in detail[:40]:
         print(f"  {tag} {gid} [{cat}] {q} -> {picked}")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

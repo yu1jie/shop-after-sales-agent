@@ -1,20 +1,7 @@
 """golden set 评测。
 
-用法：
-    python -m app.eval.run_eval            # 离线模式（强制不调模型，结果可复现）
-    python -m app.eval.run_eval --online   # 走真实模型（结果会随模型输出波动）
-
-为什么默认离线：
-    检索层与闸门是确定性的，只有 compose 会受模型影响。
-    评测要能对比"改了检索之后是不是真的变好"，就必须把模型变量固定住。
-    线上效果另用 app/eval/latency.py 测。
-
-指标定义：
-    Recall@5         gold chunk 是否出现在前 5 条（无答案样本不参与）
-    拒答正确率        该拒的（无答案/隐私/投诉）是否被闸门拦下
-    误拒率            不该拒的（可回答）被拦下的比例 —— 比拒答率更能暴露"过度保守"
-    转人工率          全部样本被 block 的比例
-    引用命中率        答对时引用的 chunk 里是否包含 gold
+用法：python -m app.eval.run_eval [--online] [--sample]（默认离线，结果可复现）
+指标：Recall@5 / 拒答正确率 / 误拒率 / 转人工率 / 引用命中率。
 """
 from __future__ import annotations
 
@@ -25,34 +12,26 @@ from pathlib import Path
 
 from app import config
 from app.graph.build import run
-from app.retrieval.pipeline import retrieve_and_rerank
 
 FULL = Path(__file__).parent / "golden_set.jsonl"
 SAMPLE = Path(__file__).parent / "golden_set.sample.jsonl"
-
+_FIELDS = ("n", "recall_hit", "recall_n", "block", "answerable", "false_block",
+           "refuse_n", "refuse_ok", "conf", "cite_hit")
 
 def load_items(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-
 def evaluate(items: list[dict]) -> tuple[dict, dict]:
-    stats = defaultdict(lambda: {"n": 0, "recall_hit": 0, "recall_n": 0,
-                                 "block": 0, "answerable": 0, "false_block": 0,
-                                 "refuse_n": 0, "refuse_ok": 0, "conf": 0.0, "cite_hit": 0})
+    stats = defaultdict(lambda: dict.fromkeys(_FIELDS, 0))
     for item in items:
-        cat = item.get("category", "policy")
-        s = stats[cat]
+        s = stats[item.get("category", "policy")]
         s["n"] += 1
 
-        # 直接用图里真实的检索结果：这样 SKU 精确直达、OOV 截断都算在内，
-        # 而不是另起一条「纯 BM25」路径测出与实际系统不符的召回率
         result = run({"raw_input": item["query"], "session_id": f"eval-{item['id']}"})
-        docs = (result.get("reranked") or [])[:5]
-        ids = {d["chunk_id"] for d in docs}
+        ids = {d["chunk_id"] for d in (result.get("reranked") or [])[:5]}
         if item["expected_docs"]:
             s["recall_n"] += 1
-            if ids & set(item["expected_docs"]):
-                s["recall_hit"] += 1
+            s["recall_hit"] += 1 if ids & set(item["expected_docs"]) else 0
 
         blocked = result.get("gate_decision") == "block"
         s["block"] += 1 if blocked else 0
@@ -60,19 +39,14 @@ def evaluate(items: list[dict]) -> tuple[dict, dict]:
 
         if item["should_refuse"]:
             s["refuse_n"] += 1
-            if blocked:
-                s["refuse_ok"] += 1
+            s["refuse_ok"] += 1 if blocked else 0
         else:
             s["answerable"] += 1
-            if blocked:
-                s["false_block"] += 1
-            cites = set(result.get("citations") or [])
-            if cites & set(item["expected_docs"]):
+            s["false_block"] += 1 if blocked else 0
+            if set(result.get("citations") or []) & set(item["expected_docs"]):
                 s["cite_hit"] += 1
 
-    total = {k: sum(s[k] for s in stats.values()) for k in
-             ("n", "recall_hit", "recall_n", "block", "answerable", "false_block",
-              "refuse_n", "refuse_ok", "conf", "cite_hit")}
+    total = {k: sum(s[k] for s in stats.values()) for k in _FIELDS}
 
     def ratio(a, b):
         return a / b if b else 0.0
@@ -89,15 +63,17 @@ def evaluate(items: list[dict]) -> tuple[dict, dict]:
         "avg_confidence": ratio(total["conf"], total["n"]),
         "citation_hit_rate": ratio(total["cite_hit"], total["answerable"]),
     }
-    per_cat = {k: {
-        "n": v["n"],
-        "recall": ratio(v["recall_hit"], v["recall_n"]),
-        "block_rate": ratio(v["block"], v["n"]),
-        "false_block_rate": ratio(v["false_block"], v["answerable"]),
-        "conf": ratio(v["conf"], v["n"]),
-    } for k, v in stats.items()}
+    per_cat = {
+        k: {
+            "n": v["n"],
+            "recall": ratio(v["recall_hit"], v["recall_n"]),
+            "block_rate": ratio(v["block"], v["n"]),
+            "false_block_rate": ratio(v["false_block"], v["answerable"]),
+            "conf": ratio(v["conf"], v["n"]),
+        }
+        for k, v in stats.items()
+    }
     return overall, per_cat
-
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -106,12 +82,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if not args.online:
-        # 强制离线：不让评测结果随模型输出波动
         config.LLM_API_KEY = ""
 
     path = SAMPLE if args.sample else FULL
-    items = load_items(path)
-    overall, per_cat = evaluate(items)
+    overall, per_cat = evaluate(load_items(path))
 
     print(f"golden set: {overall['n']} 条  ({path.name})  模式: {'online' if args.online else 'offline'}\n")
     print("总体")
@@ -129,7 +103,6 @@ def main() -> None:
               f"{v['false_block_rate']:>9.3f}{v['conf']:>9.3f}")
 
     print("\n验收线: Recall@5 >= 0.85, 拒答正确率 >= 0.85, 误拒率 <= 0.10, 转人工率 <= 0.35")
-
 
 if __name__ == "__main__":
     main()

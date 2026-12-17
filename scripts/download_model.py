@@ -1,14 +1,9 @@
-"""下载 cross-encoder 重排模型（bge-reranker-base int8 ONNX）。
-
-为什么不在 git 里放模型：266MB 的二进制会让仓库没法 clone。
-但少了它 Recall 会掉约 7 个点，所以给一个一条命令就能补齐的脚本。
+"""下载 cross-encoder 重排模型（bge-reranker-base int8 ONNX，默认走 hf-mirror）。
 
 用法：
-    python scripts/download_model.py            # 国内默认走 hf-mirror
-    python scripts/download_model.py --official # 有梯子时走官方站
-    python scripts/download_model.py --fp32     # 换成 1.1GB 的 fp32 版（更准、更慢）
-
-下完会打印一次自检：能不能加载、给一对正/负样本打分是否分得开。
+    python scripts/download_model.py            # int8 266MB
+    python scripts/download_model.py --official # 官方站
+    python scripts/download_model.py --fp32     # fp32 1.1GB
 """
 from __future__ import annotations
 
@@ -17,7 +12,6 @@ import os
 import sys
 from pathlib import Path
 
-# int8 量化版：266MB，CPU 推理比 fp32 快 2~3 倍，cross-encoder 上精度损失通常 <1%
 INT8_FILES = [
     "onnx/model_int8.onnx",
     "tokenizer.json",
@@ -26,9 +20,7 @@ INT8_FILES = [
     "special_tokens_map.json",
 ]
 FP32_FILES = ["onnx/model.onnx", *INT8_FILES[1:]]
-
 TARGET = Path("models/bge-reranker-base")
-
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -37,7 +29,6 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.official:
-        # 国内直连 huggingface.co 基本必挂，默认走镜像
         os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
     try:
@@ -46,7 +37,7 @@ def main() -> int:
         print("缺少 huggingface-hub，先执行：pip install huggingface-hub")
         return 1
 
-    repo = "Xenova/bge-reranker-base" if not args.fp32 else "BAAI/bge-reranker-base"
+    repo = "BAAI/bge-reranker-base" if args.fp32 else "Xenova/bge-reranker-base"
     files = FP32_FILES if args.fp32 else INT8_FILES
 
     TARGET.mkdir(parents=True, exist_ok=True)
@@ -54,10 +45,7 @@ def main() -> int:
         print(f"下载 {f} ...", flush=True)
         hf_hub_download(repo, f, local_dir=str(TARGET))
 
-    # 清掉 huggingface-hub 留下的元数据，目录里只留模型本身
-    for junk in TARGET.rglob("*.metadata"):
-        junk.unlink(missing_ok=True)
-    for junk in TARGET.rglob("CACHEDIR.TAG"):
+    for junk in [*TARGET.rglob("*.metadata"), *TARGET.rglob("CACHEDIR.TAG")]:
         junk.unlink(missing_ok=True)
 
     print("\n自检：")
@@ -81,7 +69,6 @@ def main() -> int:
     print(f"  相关条款 {scores[0]:.3f} | 无关条款 {scores[1]:.3f}")
     print("  分数拉得开就说明模型正常。" if scores[0] > scores[1] else "  警告：排序反了，模型可能损坏")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
