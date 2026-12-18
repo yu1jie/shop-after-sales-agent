@@ -321,7 +321,8 @@ data/raw/                 # 5 份政策文档 + FAQ（可替换成你自己的�
 mock/                     # 数据生成器 + seed.sql + SQLite + golden set 生成器
 static/index.html         # 演示台（单文件，无构建）
 docs/boundary.md          # 任务边界表（先定这张表，再写代码）
-docs/lessons-learned.md   # 踩坑记录：14 个真实问题的现象/根因/修复/面试讲法
+docs/lessons-learned.md   # 踩坑记录：真实问题的现象/根因/修复/面试讲法
+docs/changelog.md         # 版本更替记录：每版做了什么 / 暴露什么问题 / 下一版怎么改
 docs/implementation-plan.md # 六周施工手册
 ```
 
