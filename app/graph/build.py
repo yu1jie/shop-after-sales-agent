@@ -11,8 +11,9 @@ def build_graph():
     from langgraph.graph import END, StateGraph
 
     g = StateGraph(State)
-    for name, fn in (("normalize", nodes.normalize), ("guard", nodes.guard),
-                     ("classify", nodes.classify), ("verify_identity", nodes.verify_identity),
+    for name, fn in (("normalize", nodes.normalize), ("recall", nodes.recall),
+                     ("guard", nodes.guard), ("classify", nodes.classify),
+                     ("verify_identity", nodes.verify_identity),
                      ("ask_info", nodes.ask_info), ("retrieve", nodes.retrieve),
                      ("agent", nodes.agent), ("clarify", nodes.clarify_invoice_rate),
                      ("compose", nodes.compose), ("gate", nodes.gate),
@@ -20,7 +21,8 @@ def build_graph():
         g.add_node(name, fn)
 
     g.set_entry_point("normalize")
-    g.add_edge("normalize", "guard")
+    g.add_edge("normalize", "recall")
+    g.add_edge("recall", "guard")
     g.add_conditional_edges("guard", routing.route_after_guard,
                             {"handoff": "handoff", "classify": "classify"})
     g.add_conditional_edges("classify", routing.route_after_classify,

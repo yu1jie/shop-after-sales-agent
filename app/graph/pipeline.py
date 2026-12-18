@@ -18,6 +18,7 @@ def run_until_compose(payload: dict[str, Any]) -> dict:
     state: dict = dict(payload)
 
     _step(state, nodes.normalize)
+    _step(state, nodes.recall)
     _step(state, nodes.guard)
     if routing.route_after_guard(state) == "handoff":
         return _step(state, nodes.handoff)
@@ -46,7 +47,7 @@ def finish_after_stream(state: dict, draft: str, model_used: str) -> dict:
     """把流式拼出的草稿补进 state，再跑闸门与后置分流。"""
     state = dict(state)
     state["draft_answer"] = draft
-    state["citations"] = nodes.extract_citations(draft)
+    state["citations"] = nodes.citation_ids(state, draft)
     state["model_used"] = model_used
 
     _step(state, nodes.gate)

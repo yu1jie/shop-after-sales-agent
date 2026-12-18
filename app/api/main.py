@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .. import config, db, llm
+from .. import config, db, llm, session
 from ..graph import nodes, pipeline
 from ..graph.build import run
 
@@ -65,9 +65,30 @@ def _meta(state: dict, route: str, ttft: float, total: float) -> dict:
 def _payload(req: ChatRequest) -> dict:
     return {"raw_input": req.message, "session_id": req.session_id, "user_id": req.user_id}
 
+_ORDER_SLOTS = ("order_no", "sku_id", "title", "category", "status", "carrier",
+                "tracking_no", "received_at", "received_days")
+
+def _remember(result: dict) -> None:
+    """把本轮问题与已验证订单写回会话，下一轮追问才接得上。"""
+    if not result.get("session_id"):
+        return
+    slots: dict = {}
+    if result.get("identity_verified") and (order := result.get("order_ctx")):
+        slots["order"] = {**{k: order.get(k) for k in _ORDER_SLOTS},
+                          "phone_tail": result.get("phone_tail")}
+    elif result.get("pending_slot"):
+        slots["ask"] = result["pending_slot"]
+    elif result.get("intent") in nodes.NEED_ORDER_INTENTS:
+        # 答完/被拦但没验证订单：下一轮很可能就是来补订单号的
+        slots["ask"] = "order_no"
+    session.save(result["session_id"], result.get("normalized") or "",
+                 result.get("intent"), slots)
+
 @app.post("/chat")
 def chat(req: ChatRequest) -> dict:
-    return _summarize(run(_payload(req)))
+    result = run(_payload(req))
+    _remember(result)
+    return _summarize(result)
 
 def _sse(obj: dict) -> str:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
@@ -81,6 +102,7 @@ async def chat_stream(req: ChatRequest):
         state = await asyncio.to_thread(pipeline.run_until_compose, _payload(req))
 
         if pipeline.has_terminal_answer(state):
+            _remember(state)
             # 追问不是转人工，前端按 route 决定角标
             terminal_route = (
                 "clarify" if state.get("handoff_reason") in ("need_product", "rate_uniform") else "handoff"
@@ -99,21 +121,24 @@ async def chat_stream(req: ChatRequest):
                     "risk_level": state.get("risk_level")})
 
         first_token_ms = None
-        draft = ""
+        draft, streamed = "", ""
         model_used = nodes.pick_model(state)
 
         if llm.available():
             buffer: list[str] = []
             async for delta in llm.chat_stream(
                 nodes.build_compose_messages(state), model=model_used,
-                temperature=0.0, max_tokens=320
+                temperature=0.0, max_tokens=config.COMPOSE_MAX_TOKENS
             ):
                 if first_token_ms is None:
                     first_token_ms = (time.perf_counter() - t0) * 1000
                 buffer.append(delta)
                 yield _sse({"delta": delta})
-            draft = "".join(buffer).strip()
+            draft = streamed = "".join(buffer).strip()
             if not draft:  # 模型空返回，回落模板
+                draft = (await asyncio.to_thread(nodes.compose, state)).get("draft_answer", "")
+                model_used = "offline-fallback"
+            elif nodes.looks_cut(draft):  # 流到一半断了：补一份完整答案，用 replace 覆盖气泡
                 draft = (await asyncio.to_thread(nodes.compose, state)).get("draft_answer", "")
                 model_used = "offline-fallback"
         else:
@@ -123,13 +148,15 @@ async def chat_stream(req: ChatRequest):
                 if first_token_ms is None:
                     first_token_ms = (time.perf_counter() - t0) * 1000
                 yield _sse({"delta": ch})
+            streamed = draft
 
         if first_token_ms is None:
             first_token_ms = (time.perf_counter() - t0) * 1000
 
         # 后置闸门：流已发出，不通过只能发 replace 整段替换
         final = await asyncio.to_thread(pipeline.finish_after_stream, state, draft, model_used)
-        if (final.get("final_answer") or "") != draft:
+        await asyncio.to_thread(_remember, final)
+        if (final.get("final_answer") or "") != streamed:
             yield _sse({"event": "replace", "answer": final.get("final_answer") or "",
                         "reason": final.get("handoff_reason"), "gate": final.get("gate_decision")})
 

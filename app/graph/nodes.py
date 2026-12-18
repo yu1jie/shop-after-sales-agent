@@ -6,7 +6,7 @@ import difflib
 import json
 import re
 
-from .. import config, db, llm
+from .. import config, db, llm, session
 from ..retrieval.index import get_chunk, get_index
 from ..retrieval.lexicon import expand_query
 from ..retrieval.pipeline import content_terms, is_identifier, rerank, retrieve_and_rerank
@@ -45,7 +45,8 @@ OFF_PLATFORM_RE = re.compile(r"(加|转).{0,4}(微信|支付宝)|私下.{0,4}(�
 ASK_WHY_RE = re.compile(r"(为什么|为何|凭什么).{0,6}(不能|不可以|不允许|禁止)")
 SAFETY_RE = re.compile(r"(起火|爆炸|烧伤|触电|食物中毒|过敏|住院)")
 ORDER_NO_RE = re.compile(r"SO\d{12}")
-PHONE_TAIL_RE = re.compile(r"(?:尾号|后四位|手机尾号)[：: ]?\s*(\d{4})")
+PHONE_TAIL_RE = re.compile(r"(?:尾号|后四位|手机尾号)[：: ]?\s*(?:是)?\s*(\d{4})")
+_BARE_TAIL_RE = re.compile(r"^\D{0,6}(\d{4})\D{0,6}$")
 SKU_RE = re.compile(r"SKU-[A-Z]\d{3}")
 MONEY_PROMISE_RE = re.compile(r"(赔|补偿|退您|给您|赔您).{0,8}\d+(?:\.\d+)?\s*元")
 TIME_PROMISE_RE = re.compile(r"(保证|一定|肯定).{0,8}(送达|到货|到|发出)")
@@ -65,9 +66,9 @@ _FIXED_HANDOFF_ANSWERS = {
     "安全事件，立即升级人工": "您反馈的是安全问题，我们已经加急转接人工专员，请保持电话畅通；如涉及人身伤害，请先就医并保留凭证。"}
 
 SYSTEM_PROMPT = (
-    "你是电商售后客服。只能依据给定资料回答，每个结论后必须标注来源，格式 [chunk_id]。资料没有的内容不要编，直接说明需要转人工。不做金额承诺、不做时效承诺。"
+    "你是电商售后客服。只能依据给定资料回答，每个结论后必须标注来源，格式 [chunk_id]，chunk_id 必须抄资料里方括号内的原值，不要写占位符。资料没有的内容不要编，直接说明需要转人工。不做金额承诺、不做时效承诺。"
     "回答控制在 120 字以内：先给结论，再给依据，不要罗列资料原文。"
-    "「业务事实」是系统查库得到的确定数据，高于资料，直接陈述，不要再说「建议转人工确认」或「以实际为准」。"
+    "「业务事实」是系统查库得到的确定数据，高于资料，直接陈述，不要再说「建议转人工确认」或「以实际为准」；只有业务事实、没有资料时，照样直接答。"
 )
 
 def normalize(state: State) -> dict:
@@ -78,6 +79,35 @@ def normalize(state: State) -> dict:
         "active_sku": sku.group(0) if sku else state.get("active_sku"),
         "turn_count": int(state.get("turn_count", 0)) + 1,
     }
+
+def _has_topic(text: str) -> bool:
+    probe = f"{text} {expand_query(text)}"
+    return any(k in probe for _, keywords in INTENT_RULES for k in keywords)
+
+def _refers_self(text: str) -> bool:
+    return any(k in text for k in PERSONAL_REF) or "这单" in text or "那单" in text
+
+def recall(state: State) -> dict:
+    """接上一轮：只补参数时沿用上一轮的问题；同一话题里已验证的订单自动带过来。"""
+    text = state.get("normalized") or ""
+    sess = session.load(state.get("session_id") or "")
+    if not sess:
+        return {}
+
+    topic = _has_topic(text)
+    prev = sess.get("query") or ""
+    # 上一轮在追问尾号，这句只回了「9902」：补上「尾号」二字，并清掉上一轮的旧尾号
+    if sess.get("ask") == "phone_tail" and (m := _BARE_TAIL_RE.match(text)):
+        text = f"尾号 {m.group(1)}"
+        prev = PHONE_TAIL_RE.sub("", prev)
+    # 纯参数单独一句没有意图词，接回上一轮问题，否则会掉进 other 转人工
+    if not topic and prev:
+        text = f"{prev[:160]} {text}".strip()
+
+    patch: dict = {"normalized": text}
+    if (order := sess.get("order")) and (not topic or _refers_self(text)):
+        patch.update(order_ctx=order, identity_verified=True, phone_tail=order.get("phone_tail"))
+    return patch
 
 def guard(state: State) -> dict:
     text = state.get("normalized") or ""
@@ -108,12 +138,18 @@ def classify(state: State) -> dict:
         intent = "return_policy"
 
     has_order_no = bool(ORDER_NO_RE.search(text))
+    # 只贴了订单号/尾号（多轮追问补参数的典型句式）：按查订单处理，不然落到 other
+    if intent == "other" and has_order_no:
+        intent = "order_status"
     needs_order = has_order_no or (intent in NEED_ORDER_INTENTS and has_order_context)
+    # 「我这单能退吗」指的是具体一单：没给订单号就先要身份，别拿政策糊过去
+    if _refers_self(text) and not has_order_no and intent in ("return_policy", "return_eligibility"):
+        needs_order = True
     if needs_order and risk == "L0":
         risk = "L1"
 
     multi_hop = bool(
-        (intent == "return_eligibility" and needs_order)
+        (intent in ("return_eligibility", "logistics", "order_status") and needs_order)
         or (intent == "invoice" and (state.get("active_sku") or has_order_no))
     )
     rate_needs_product = (
@@ -126,20 +162,27 @@ def classify(state: State) -> dict:
 
 def verify_identity(state: State) -> dict:
     text = state.get("normalized") or ""
-    order_match = ORDER_NO_RE.search(text)
-    phone_match = PHONE_TAIL_RE.search(text)
-    if not (order_match and phone_match):
+    # 多轮里可能同时出现旧尾号和新尾号，取最后一次说的
+    order_match = ORDER_NO_RE.findall(text)
+    phone_match = PHONE_TAIL_RE.findall(text)
+    phone_tail = phone_match[-1] if phone_match else ""
+    if not (order_match and phone_tail):
         return {"identity_verified": False}
 
-    result = call_tool("get_order", {
-        "order_no": order_match.group(0), "phone_tail": phone_match.group(1)})
+    result = call_tool("get_order", {"order_no": order_match[-1], "phone_tail": phone_tail})
     if result["ok"] and result["result"].get("found"):
         # 订单里的 sku 只给 agent() 用，不回填 active_sku，否则 retrieve 会强制置顶商品 chunk
-        return {"identity_verified": True, "order_ctx": result["result"]}
-    return {"identity_verified": False}
+        return {"identity_verified": True, "order_ctx": result["result"], "phone_tail": phone_tail}
+    return {"identity_verified": False,
+            "identity_failed": (result.get("result") or {}).get("reason") == "identity_mismatch"}
 
 def ask_info(state: State) -> dict:
     text = state.get("normalized") or ""
+    if state.get("identity_failed"):
+        return {
+            "gate_decision": "block", "handoff_reason": "identity_mismatch", "pending_slot": "phone_tail",
+            "final_answer": "订单号与下单手机号后四位对不上。为了保护您的账户安全，请核对后重新提供下单手机号后四位。",
+        }
     missing = []
     if not ORDER_NO_RE.search(text):
         missing.append("订单号")
@@ -148,6 +191,7 @@ def ask_info(state: State) -> dict:
     need = "和".join(missing) or "订单号与手机号后四位"
     return {
         "gate_decision": "block", "handoff_reason": "identity_required",
+        "pending_slot": "phone_tail" if missing == ["下单手机号后四位"] else "order_no",
         "final_answer": f"为了保护您的账户安全，需要先核对身份。请提供{need}，我帮您查询这笔订单。",
     }
 
@@ -225,9 +269,18 @@ def agent(state: State) -> dict:
             "category": order.get("category"), "received_days": order.get("received_days")})
         trace.append({"tool": "check_return_eligibility", "args": {"reason": reason}, "result": result})
 
-    if intent == "logistics" and order.get("tracking_no") and len(trace) < config.MAX_AGENT_STEPS:
-        result = call_tool("get_logistics", {"order_no": order["order_no"]})
-        trace.append({"tool": "get_logistics", "args": {}, "result": result})
+    if intent == "logistics" and order and len(trace) < config.MAX_AGENT_STEPS:
+        if order.get("tracking_no"):
+            result = call_tool("get_logistics", {"order_no": order["order_no"]})
+            trace.append({"tool": "get_logistics", "args": {}, "result": result})
+        else:  # 还没发货：把订单状态当事实，别再让模型猜物流
+            trace.append({"tool": "get_order", "args": {},
+                          "result": {"ok": True, "tool": "get_order", "result": order}})
+
+    if intent == "order_status" and order and len(trace) < config.MAX_AGENT_STEPS:
+        # 订单在 verify_identity 已经查过一次，这里直接当事实用，不重复查库
+        trace.append({"tool": "get_order", "args": {"order_no": order["order_no"]},
+                      "result": {"ok": True, "tool": "get_order", "result": order}})
 
     sku = state.get("active_sku") or order.get("sku_id")
     if intent == "invoice" and sku and len(trace) < config.MAX_AGENT_STEPS:
@@ -284,6 +337,18 @@ def _offline_compose(state: State) -> tuple[str, list[str]]:
             break
     return "\n".join(parts), citations
 
+_STATUS_CN = {"pending_ship": "待发货", "shipped": "已发货", "received": "已签收",
+              "completed": "已完成", "refunding": "退款中", "cancelled": "已取消"}
+
+def _order_fact(o: dict) -> str:
+    line = (f"订单 {o.get('order_no')}（{o.get('title', '')}）当前状态："
+            f"{_STATUS_CN.get(o.get('status'), o.get('status'))}")
+    if o.get("received_days") is not None:
+        line += f"，已签收 {o['received_days']} 天"
+    if o.get("carrier") and o.get("tracking_no"):
+        line += f"，由{o['carrier']}承运，运单号 {o['tracking_no']}"
+    return line + "。"
+
 def _facts_from_trace(trace: list[dict]) -> str:
     lines: list[str] = []
     for step in trace:
@@ -301,7 +366,10 @@ def _facts_from_trace(trace: list[dict]) -> str:
             else:
                 lines.append(f"很抱歉，这笔订单不符合退换条件：{data.get('explain', data.get('reason'))}。")
         elif step["tool"] == "get_logistics" and data.get("found"):
-            lines.append(f"您的包裹由{data['carrier']}承运，运单号 {data['tracking_no']}。")
+            lines.append(f"您的包裹由{data['carrier']}承运，运单号 {data['tracking_no']}，"
+                         f"当前状态：{_STATUS_CN.get(data.get('status'), data.get('status'))}。")
+        elif step["tool"] == "get_order" and data.get("order_no"):
+            lines.append(_order_fact(data))
         elif step["tool"] == "get_invoice_info" and data.get("found"):
             lines.append(data["summary"] + "。")
             if data.get("special_invoice"):
@@ -316,8 +384,13 @@ def build_compose_messages(state: State) -> list[dict[str, str]]:
             {"role": "user",
              "content": f"用户问题：{state.get('normalized')}\n\n业务事实：{facts or '无'}\n\n可引用资料：\n{context}"}]
 
-def extract_citations(text: str) -> list[str]:
-    return re.findall(r"\[([a-zA-Z0-9_\-]+)\]", text)
+def extract_citations(text: str, allowed: set[str] | None = None) -> list[str]:
+    """括号里的 id；给了 allowed 就只留真被检索到的，挡掉 [chunk_id] 占位符和幻觉 id。"""
+    ids = re.findall(r"\[([a-zA-Z0-9_\-]+)\]", text)
+    return [i for i in dict.fromkeys(ids) if allowed is None or i in allowed]
+
+def citation_ids(state: State, text: str) -> list[str]:
+    return extract_citations(text, {d["chunk_id"] for d in (state.get("reranked") or [])})
 
 def pick_model(state: State) -> str:
     risk = state.get("risk_level") or "L0"
@@ -325,13 +398,20 @@ def pick_model(state: State) -> str:
         return config.LLM_MODEL_SMALL or config.LLM_MODEL
     return config.LLM_MODEL
 
+def looks_cut(text: str) -> bool:
+    """答案半句断掉：模型把 token 预算烧在 reasoning 上时会出现。"""
+    return bool(text) and not text.rstrip().endswith(("。", "！", "？", "…", "）", ")", "]", "”"))
+
 def compose(state: State) -> dict:
     order = state.get("order_ctx") or {}
     if llm.available():
         model = pick_model(state)
-        draft = llm.chat(build_compose_messages(state), model=model, temperature=0.0, max_tokens=320)
-        if draft:
-            return {"draft_answer": draft, "citations": extract_citations(draft), "model_used": model}
+        # 断了就重试一次，两次都断用模板兜底：宁可少点润色，也不能发半句话
+        for _ in range(2):
+            draft = llm.chat(build_compose_messages(state), model=model, temperature=0.0,
+                             max_tokens=config.COMPOSE_MAX_TOKENS)
+            if draft and not looks_cut(draft):
+                return {"draft_answer": draft, "citations": citation_ids(state, draft), "model_used": model}
 
     draft, citations = _offline_compose(state)
     if order:
@@ -398,7 +478,7 @@ def gate(state: State) -> dict:
     risk = state.get("risk_level") or "L0"
     docs = state.get("reranked") or []
 
-    cites = set(extract_citations(text))
+    cites = set(citation_ids(state, text))
     tool_evidence = _tool_evidence(state)
     citable = _citable_docs(state)
     # 分母 = 该引几条 + 工具事实；citable 为空就是"没有一条该引"，不拿 len(docs) 兜底
@@ -415,12 +495,21 @@ def gate(state: State) -> dict:
         "retrieval_agreement": round(agreement, 4), "risk_penalty": config.RISK_PENALTY.get(risk, 0.0),
     }
     w = config.CONFIDENCE_WEIGHTS
-    confidence = (
-        w["rerank_top1"] * parts["rerank_top1"] + w["citation_coverage"] * parts["citation_coverage"]
-        + w["self_consistency"] * parts["self_consistency"]
-        + w["retrieval_agreement"] * parts["retrieval_agreement"]
-        + w["risk"] * (1 - parts["risk_penalty"])
-    )
+    # 答案完全由工具事实支撑（没有该引的资料）时，检索类因子不适用，按剩余因子归一
+    fact_only = bool(tool_evidence and not citable)
+    if fact_only:
+        applicable = {"citation_coverage": parts["citation_coverage"],
+                      "self_consistency": parts["self_consistency"],
+                      "risk": 1 - parts["risk_penalty"]}
+        confidence = (sum(w[k] * v for k, v in applicable.items())
+                      / sum(w[k] for k in applicable))
+    else:
+        confidence = (
+            w["rerank_top1"] * parts["rerank_top1"] + w["citation_coverage"] * parts["citation_coverage"]
+            + w["self_consistency"] * parts["self_consistency"]
+            + w["retrieval_agreement"] * parts["retrieval_agreement"]
+            + w["risk"] * (1 - parts["risk_penalty"])
+        )
     parts["total"] = round(confidence, 4)
 
     if MONEY_PROMISE_RE.search(text):
@@ -470,7 +559,7 @@ def handoff(state: State) -> dict:
         except Exception:
             pass
 
-    if reason == "identity_required":
+    if reason in ("identity_required", "identity_mismatch"):
         answer = state.get("final_answer") or "需要先核对身份才能继续。"
     elif reason in _FIXED_HANDOFF_ANSWERS:
         answer = _FIXED_HANDOFF_ANSWERS[reason] + (f"（工单号 {ticket_id}）" if ticket_id else "")

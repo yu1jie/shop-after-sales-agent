@@ -47,6 +47,9 @@ class State(TypedDict, total=False):
     multi_hop: bool
     rate_needs_product: bool
     identity_verified: bool
+    identity_failed: bool
+    phone_tail: str
+    pending_slot: str
     order_ctx: dict | None
 
     # 检索（retrieval_extra 必须声明：LangGraph 只透传 TypedDict 已有的字段）

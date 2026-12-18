@@ -33,6 +33,8 @@ LLM_MODEL = os.getenv("LLM_MODEL", "")
 LLM_MODEL_SMALL = os.getenv("LLM_MODEL_SMALL", LLM_MODEL)
 LLM_ENABLE_THINKING = os.getenv("LLM_ENABLE_THINKING", "0") == "1"
 LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", 60))
+# 生成上限：reasoning token 也吃这个预算，太小会把 120 字答案从中间截断（见 lessons §49）
+COMPOSE_MAX_TOKENS = int(os.getenv("COMPOSE_MAX_TOKENS", 800))
 
 # Embedding（留空则只用 BM25）
 EMBEDDING_API_KEY = os.getenv("EMBEDDING_API_KEY", "")
