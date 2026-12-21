@@ -38,6 +38,7 @@
 | 十七、路由与误拒 | 48 | 「投诉/赔付/改地址」被当动作一刀切转人工，11 条没进检索 | **v0.14 已修（误拒 0.014）** |
 | 十八、多轮会话与边界 | 49–51 | 多轮补槽位；验单后省略追问接不上 / 投诉串台 / 多轮丢意图；抄错订单号 / 事实答案自洽抖动 | **v0.15 实现、v0.16 补齐边界（§50–§51）** |
 | 十九、并发隔离 | 52 | 多用户并发对话是否串台；不传 `session_id` 时匿名调用方共用 `"default"` 会话 | **v0.17 已修**（6 人并发 5 组场景无串台，83 请求全 200） |
+| 二十、会话生命周期 | 53 | SQLite 连接何时释放；`sessions` 行永不过期、无限增长，旧 session_id 隔很久仍带出旧订单 | **v0.18 已加 24h TTL**（load 过滤过期 + 节流清理） |
 | 十四、待办清单 | — | 按 P0–P2 排序 | — |
 
 ---
@@ -1875,6 +1876,39 @@ invoice 的 multi_hop 还要求 `active_sku or has_order_no`。规则得写成�
 **面试讲法**
 
 并发隔离先看两层：一是**请求内状态**是否每请求独立（state dict、图调用都是新建的，SQLite 写入靠 PK upsert + busy timeout，实测并发无错）；二是**共享存储的 key 怎么取**——真正的坑是缺省值 `"default"`：看起来人人有会话，其实是所有人共用同一份，`user_id` 又不参与 key，于是「后来的匿名用户继承前一人的订单」。凡是「按 id 存会话」的接口，缺省 id 必须为空/随机，不能给共享常量。
+
+---
+
+### 53. 会话数据什么时候释放：24 小时 TTL（v0.18 已加）
+
+**现象**
+
+核对「SQLite 表何时释放、对话结束是否清空」时发现：
+
+- 连接层没问题：`db.connect()` 每次调用新建连接、`finally: conn.close()`，`execute()` 里 commit 后立即关闭，不常驻、不留锁。
+- 数据层没有清理：`sessions` 表按 `session_id` 一行、每轮 upsert 覆盖，但没有 TTL、没有删除接口、没有清理任务；`updated_at` 字段写了没用。长期运行表无限增长，旧 `session_id` 隔很久再问「那能退吗」仍会带出旧订单。
+
+**根因**
+
+v0.15 存 SQLite 是为了重启后追问能接上，只做了写入（upsert），没做生命周期管理。
+
+**修复**
+
+- `app/config.py`：新增 `SESSION_TTL_HOURS = 24`（可用环境变量 `SESSION_TTL_HOURS` 覆盖）。
+- `app/session.py`：
+  - `load()` 查询加 `AND updated_at >= datetime('now', '-24 hours')`，超过 24 小时的会话行**逻辑上直接视为无会话**（马上失效，不等清理任务）。
+  - `_purge_expired()`：`DELETE FROM sessions WHERE updated_at < datetime('now', ...)`，模块记时**每 10 分钟最多执行一次**，避免每次请求都写一次库。
+  - `save()` 不变：新消息照常 upsert，`updated_at` 刷新为当前时间。
+
+**结果**
+
+- 单测：`-25h`、`-24h1m` 的行 `load()` 返回 `{}` 且行被物理删除；`-23h`、刚写入的行正常读出；清理只删过期行。
+- HTTP 端到端：验单后把该会话 `updated_at` 改成 25 小时前，再发「那能退吗」→ `gate=block`、`intent=return_policy`、`tools=[]`，不再调 `check_return_eligibility`、答案里没有旧订单号/商品/「27 天」；该行 slots 被重置为 `{}`。同一时刻 24h 内的会话仍正常 `pass` 并调 `check_return_eligibility`。启动前插入的过期行在第一次请求时被清掉。
+- 回归：6 人并发场景 A 18/18 通过（首次并发 load 同时触发 purge 也无锁库/报错）；200 条离线指标不变。
+
+**面试讲法**
+
+「释放 SQLite」要分两层答：连接层（每次操作 connect→commit→close，不池化不常驻）和数据层（TTL）。TTL 用两招：读路径在 `WHERE` 里直接过滤 `updated_at`，保证过期瞬间失效；物理删除用节流 DELETE，避免每个请求都抢写锁。时间统一用 SQLite 的 `datetime('now')`（UTC）存和比较，避免 Python 本地时区和库里 UTC 混用差 8 小时。
 
 ---
 

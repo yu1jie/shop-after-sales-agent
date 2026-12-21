@@ -25,6 +25,8 @@ _load_dotenv(ROOT / ".env")
 # 数据
 DB_PATH = Path(os.getenv("SHOP_DB", ROOT / "mock" / "shop.db"))
 CHUNK_FILE = Path(os.getenv("CHUNK_FILE", ROOT / "data" / "chunks.jsonl"))
+# 多轮会话槽位存活时长（小时）：超过该时长没新消息即过期，load 视为无会话并清理
+SESSION_TTL_HOURS = float(os.getenv("SESSION_TTL_HOURS", 24))
 
 # LLM（留空则离线模式，全链路仍可跑通）
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
