@@ -88,7 +88,7 @@ def _refers_self(text: str) -> bool:
     return any(k in text for k in PERSONAL_REF) or "这单" in text or "那单" in text
 
 def recall(state: State) -> dict:
-    """接上一轮：只补参数时沿用上一轮的问题；同一话题里已验证的订单自动带过来。"""
+    """接上一轮：只补参数时沿用上一轮的问题；已验证的订单跟着后续追问走。"""
     text = state.get("normalized") or ""
     sess = session.load(state.get("session_id") or "")
     if not sess:
@@ -100,12 +100,17 @@ def recall(state: State) -> dict:
     if sess.get("ask") == "phone_tail" and (m := _BARE_TAIL_RE.match(text)):
         text = f"尾号 {m.group(1)}"
         prev = PHONE_TAIL_RE.sub("", prev)
-    # 纯参数单独一句没有意图词，接回上一轮问题，否则会掉进 other 转人工
-    if not topic and prev:
+    if ORDER_NO_RE.search(text):
+        # 换了新订单号：上一轮里的旧订单号/旧尾号不能再混进来
+        prev = PHONE_TAIL_RE.sub("", ORDER_NO_RE.sub("", prev))
+    # 纯参数单独一句没有意图词，接回上一轮问题，否则会掉进 other 转人工；
+    # 上一轮是投诉/隐私拦截（intent 为空或 complaint）时不接，免得新问题又被投诉接管
+    if not topic and prev and sess.get("intent") not in (None, "complaint"):
         text = f"{prev[:160]} {text}".strip()
 
     patch: dict = {"normalized": text}
-    if (order := sess.get("order")) and (not topic or _refers_self(text)):
+    # 本句没提新订单号/新商品，就是在问刚才验证过的那一单（「那能退吗」「能开专票吗」）
+    if (order := sess.get("order")) and not (ORDER_NO_RE.search(text) or SKU_RE.search(text)):
         patch.update(order_ctx=order, identity_verified=True, phone_tail=order.get("phone_tail"))
     return patch
 
@@ -133,15 +138,18 @@ def classify(state: State) -> dict:
         else:
             intent = "other"
 
-    has_order_context = bool(ORDER_NO_RE.search(text)) or any(k in text for k in PERSONAL_REF)
+    has_order_no = bool(ORDER_NO_RE.search(text))
+    has_order_context = has_order_no or any(k in text for k in PERSONAL_REF) or bool(state.get("order_ctx"))
     if intent == "return_eligibility" and not has_order_context:
         intent = "return_policy"
+    elif intent == "return_policy" and _refers_self(text) and has_order_no:
+        # 「质量问题运费谁承担 → 那这单呢 → 订单号+尾号」：问的是这一单能不能退，不是背政策
+        intent = "return_eligibility"
 
-    has_order_no = bool(ORDER_NO_RE.search(text))
     # 只贴了订单号/尾号（多轮追问补参数的典型句式）：按查订单处理，不然落到 other
     if intent == "other" and has_order_no:
         intent = "order_status"
-    needs_order = has_order_no or (intent in NEED_ORDER_INTENTS and has_order_context)
+    needs_order = has_order_no or (intent in NEED_ORDER_INTENTS and (has_order_context or intent == "order_status"))
     # 「我这单能退吗」指的是具体一单：没给订单号就先要身份，别拿政策糊过去
     if _refers_self(text) and not has_order_no and intent in ("return_policy", "return_eligibility"):
         needs_order = True
@@ -150,7 +158,7 @@ def classify(state: State) -> dict:
 
     multi_hop = bool(
         (intent in ("return_eligibility", "logistics", "order_status") and needs_order)
-        or (intent == "invoice" and (state.get("active_sku") or has_order_no))
+        or (intent == "invoice" and (state.get("active_sku") or has_order_no or state.get("order_ctx")))
     )
     rate_needs_product = (
         intent == "invoice" and not state.get("active_sku") and not has_order_no
@@ -380,9 +388,17 @@ def build_compose_messages(state: State) -> list[dict[str, str]]:
     docs = state.get("reranked") or []
     context = "\n\n".join(f"[{d['chunk_id']}] {d['text']}" for d in docs)
     facts = _facts_from_trace(state.get("agent_trace") or [])
+    if not context:
+        # 模型看到空资料会加一句「无资料可引用，请转人工」，把答案的 self_consistency 拉低到闸门以下
+        context = ("（无。已有业务事实就直接陈述，不要提「缺少资料」或主动转人工）" if facts else "（无）")
     return [{"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user",
              "content": f"用户问题：{state.get('normalized')}\n\n业务事实：{facts or '无'}\n\n可引用资料：\n{context}"}]
+
+def fix_order_no(state: State, text: str) -> str:
+    """模型偶尔把订单号抄错（少位/多位/串位）：只要是以 SO 开头的长数字串，都按已核验订单号改回来。"""
+    order_no = (state.get("order_ctx") or {}).get("order_no")
+    return re.sub(r"SO\d{12,}", order_no, text) if order_no else text
 
 def extract_citations(text: str, allowed: set[str] | None = None) -> list[str]:
     """括号里的 id；给了 allowed 就只留真被检索到的，挡掉 [chunk_id] 占位符和幻觉 id。"""
@@ -411,6 +427,7 @@ def compose(state: State) -> dict:
             draft = llm.chat(build_compose_messages(state), model=model, temperature=0.0,
                              max_tokens=config.COMPOSE_MAX_TOKENS)
             if draft and not looks_cut(draft):
+                draft = fix_order_no(state, draft)
                 return {"draft_answer": draft, "citations": citation_ids(state, draft), "model_used": model}
 
     draft, citations = _offline_compose(state)

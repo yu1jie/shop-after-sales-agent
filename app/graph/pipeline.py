@@ -46,6 +46,7 @@ def has_terminal_answer(state: State) -> bool:
 def finish_after_stream(state: dict, draft: str, model_used: str) -> dict:
     """把流式拼出的草稿补进 state，再跑闸门与后置分流。"""
     state = dict(state)
+    draft = nodes.fix_order_no(state, draft)
     state["draft_answer"] = draft
     state["citations"] = nodes.citation_ids(state, draft)
     state["model_used"] = model_used
