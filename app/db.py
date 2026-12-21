@@ -11,7 +11,7 @@ from . import config
 def connect():
     if not config.DB_PATH.exists():
         raise FileNotFoundError(f"{config.DB_PATH} 不存在，请先运行: python mock/gen_seed.py && python mock/load_mock.py")
-    conn = sqlite3.connect(str(config.DB_PATH))
+    conn = sqlite3.connect(str(config.DB_PATH), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
         yield conn

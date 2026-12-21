@@ -72,10 +72,20 @@ def _check_return_eligibility(args: schemas.CheckReturnEligibilityArgs) -> dict:
 
 def _new_ticket(order_no, issue_type: str, summary: str, priority: str) -> str:
     today = dt.date.today()
-    tid = f"T{today:%Y%m%d}{int(db.one('SELECT COUNT(*) AS c FROM tickets')['c']) + 1:04d}"
-    db.execute("INSERT INTO tickets (ticket_id, order_no, issue_type, summary, priority, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
-               (tid, order_no, issue_type, summary, priority, today.isoformat()))
-    return tid
+    # BEGIN IMMEDIATE 原子生成单号，避免并发转人工同时 COUNT 撞主键（§55）
+    with db.connect() as c:
+        c.isolation_level = None
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            n = int(c.execute("SELECT COUNT(*) FROM tickets").fetchone()[0])
+            tid = f"T{today:%Y%m%d}{n + 1:04d}"
+            c.execute("INSERT INTO tickets (ticket_id, order_no, issue_type, summary, priority, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                      (tid, order_no, issue_type, summary, priority, today.isoformat()))
+            c.execute("COMMIT")
+            return tid
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
 
 def _create_ticket(args: schemas.CreateTicketArgs) -> dict:
     return {"ticket_id": _new_ticket(args.order_no, args.issue_type, args.summary, args.priority), "priority": args.priority, "status": "open"}

@@ -12,7 +12,7 @@ from ..tools.registry import CATEGORY_CN, call_tool
 
 INTENT_RULES: list[tuple[str, list[str]]] = [
     ("complaint", ["投诉", "12315", "差评", "曝光", "举报", "气死", "太差"]),
-    ("refund_dispute", ["赔偿", "赔付", "赔钱", "差价", "少退", "退款不对", "补偿"]),
+    ("refund_dispute", ["赔偿", "赔付", "赔钱", "赔我", "差价", "少退", "退款不对", "补偿"]),
     ("address_change", ["改地址", "修改地址", "换个地址", "地址填错"]),
     ("return_eligibility", ["能退", "可以退", "能换", "退得了", "符合退", "能退吗"]),
     ("return_policy", ["无理由", "几天", "政策", "怎么退", "怎么换", "退换规则", "运费承担", "退款", "运费谁"]),
@@ -30,7 +30,7 @@ POLICY_Q_RE = re.compile(r"(怎么|如何|为什么|为何|多少|吗|呢|能不
 # 投诉/赔付/改地址：有动作/威胁才升级风险，纯问规则按普通政策处理
 ACTION_PATTERNS = {
     "complaint": re.compile(r"(我要|我想|必须赔|必须给|要求赔|给我赔|赔我|赔钱|曝光|举报|差评|12315|消协|工商|媒体|告你们|骗子|骗人|垃圾|太差|气死|破东西|少退|退款不对)"),
-    "refund_dispute": re.compile(r"(赔我|赔钱|必须赔|要求赔|给我赔|少退|退款不对|补偿我|赔给我)"),
+    "refund_dispute": re.compile(r"((?<!能)赔我|赔钱|必须赔|要求赔|给我赔|少退|退款不对|补偿我|赔给我)"),
     "address_change": re.compile(r"(帮我改|给我改|改一下|改成|修改一下|地址填错|改地址到|换个地址)"),
 }
 PRIVACY_RE, OFF_PLATFORM_RE = re.compile(r"(朋友|别人|他人|同事).{0,8}(订单|地址|电话|信息)"), re.compile(r"(加|转).{0,4}(微信|支付宝)|私下.{0,4}(转账|交易)")
@@ -156,7 +156,8 @@ def ask_info(state: State) -> dict:
 def retrieve(state: State) -> dict:
     text, intent = state.get("normalized") or "", state.get("intent") or "other"
     cat_term = ""
-    if m := ORDER_NO_RE.search(text):
+    # 纯查订单不回填商品类目：否则食品订单会命中 faq-007「食品能退吗」破坏 fact_only 判定（§55）
+    if intent != "order_status" and (m := ORDER_NO_RE.search(text)):
         row = db.one("SELECT p.category AS category FROM orders o JOIN products p ON p.sku_id = o.sku_id WHERE o.order_no = ?", (m.group(0),))
         cat_term = CATEGORY_CN.get(row["category"], "") if row else ""
     extra = " ".join(x for x in (cat_term, expand_query(text)) if x)

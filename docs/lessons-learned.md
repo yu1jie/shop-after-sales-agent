@@ -1930,6 +1930,37 @@ v0.15 存 SQLite 是为了重启后追问能接上，只做了写入（upsert）
 
 ---
 
+### 55. 真实在线 AI 并发压测暴露的 3 处隐蔽缺陷（v0.20.1 已修）
+
+**现象**
+
+起本地在线服务（MiMo pro/flash）跑 37 项端到端测试（多轮 / 6 人并发同步与 SSE / 混合读写 / 护栏对抗 / TTL），首轮 33/37，暴露 3 个离线评测集从未覆盖的真实问题：
+1. **6 人并发查单里，2 个食品订单（u5/u6）同步和流式全部 `gate=block`**，而另外 4 个鞋靴/小家电订单全过。
+2. **并发护栏压测中，投诉威胁（G6）虽正确 L3 拦截，但 `ticket_id=None`**，静默丢工单。
+3. **直接索赔「赔我 500 元」（G8）没进 L2 转人工**，反而走 L0 政策问答。
+
+**根因**
+
+1. `retrieve()` 对所有带订单号的查询都回填中文类目：纯查单（`intent="order_status"`）回填「食品」后命中 `faq-007`（食品能退吗，覆盖率 0.50、cross 分仅 0.05），导致 `citable` 非空、`fact_only` 失效，置信度被拉到 0.52 被闸门拦截。
+2. `_new_ticket()` 用「先 `SELECT COUNT(*)` 再 `INSERT`」跨两条连接生成 `ticket_id`：两个高风险请求同时转人工时读到相同行数，撞上 `tickets.ticket_id PRIMARY KEY` 抛出 `IntegrityError`，被 `call_tool()` 兜底吞掉返回 `ok=False`。
+3. `ACTION_PATTERNS["refund_dispute"]` 写了「赔我」，但 `INTENT_RULES["refund_dispute"]` 漏写了「赔我」，导致「赔我 500 元」直接掉到 `other` 绕过了动作升级。
+
+**修复**
+
+- `nodes.retrieve()`：`intent != "order_status"` 时才回填订单商品类目。
+- `db.connect()` 设 `timeout=10.0`；`registry._new_ticket()` 改用单连接 `BEGIN IMMEDIATE` 原子事务完成 `COUNT + INSERT + COMMIT`。
+- `INTENT_RULES["refund_dispute"]` 补「赔我」，`ACTION_PATTERNS["refund_dispute"]` 改为 `(?<!能)赔我`（保持「能赔我 500 元吗」仍走 L0 政策答复，不破坏 200 条基线）。
+
+**结果**
+
+16 线程同时建单 16/16 唯一无冲突；全量 37 项真实在线 AI 端到端测试 **37/37 全部通过**，专票集 **18/18**，0 串台 / 0 锁库 / 0 Traceback。
+
+**面试讲法**
+
+离线评测只验证了单线程确定性逻辑，真正的生产坑（跨类目检索污染、SQLite 并发主键 TOCTOU 竞态、规则表上下游词表漂移）只有在**真实多类目并发压测**下才会同时浮出水面；尤其是被工具层 `try/except` 吞掉的 `IntegrityError`，表现只是工单号为空、接口照常返回 200，必须靠并发断言才能抓出来。
+
+---
+
 ## 十四、还没有解决的（诚实清单）
 
 | 优先级 | 项 | 现状 | 计划 |
