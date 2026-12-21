@@ -1,11 +1,12 @@
 """LLM 封装（OpenAI 兼容）；未配 key 时进入离线模式。"""
 from __future__ import annotations
 
-import json
+import json, logging
 from typing import Any
 
 from . import config
 
+_LOG = logging.getLogger(__name__)
 _CLIENTS: dict[bool, Any] = {}
 
 def available() -> bool:
@@ -31,17 +32,21 @@ def chat(messages: list[dict[str, str]], model: str | None = None, temperature: 
         return ""
     try:
         resp = _client().chat.completions.create(**_req(messages, model, temperature, max_tokens))
-    except ImportError:
+        return (resp.choices[0].message.content or "").strip()
+    except Exception as exc:  # 超时/5xx/限流/缺依赖均回落模板，不把 500 抛给用户（§57）
+        _LOG.warning("llm chat failed: %s", exc)
         return ""
-    return (resp.choices[0].message.content or "").strip()
 
 async def chat_stream(messages: list[dict[str, str]], model: str | None = None, temperature: float = 0.0, max_tokens: int = 320):
     if not available():
         return
-    stream = await _client(True).chat.completions.create(**_req(messages, model, temperature, max_tokens, stream=True))
-    async for chunk in stream:
-        if chunk.choices and chunk.choices[0].delta.content:
-            yield chunk.choices[0].delta.content
+    try:
+        stream = await _client(True).chat.completions.create(**_req(messages, model, temperature, max_tokens, stream=True))
+        async for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                yield chunk.choices[0].delta.content
+    except Exception as exc:
+        _LOG.warning("llm stream failed: %s", exc)
 
 def chat_json(messages: list[dict[str, str]], **kwargs: Any) -> dict | None:
     raw = chat(messages, **kwargs).removeprefix("```json").removeprefix("```").removesuffix("```").strip()

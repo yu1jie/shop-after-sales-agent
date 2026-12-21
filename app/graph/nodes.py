@@ -120,7 +120,7 @@ def classify(state: State) -> dict:
     if needs_order and risk == "L0":
         risk = "L1"
     multi_hop = bool((intent in ("return_eligibility", "logistics", "order_status") and needs_order) or (intent == "invoice" and (state.get("active_sku") or has_no or order_ctx)))
-    rate_needs_product = intent == "invoice" and not state.get("active_sku") and not has_no and bool(RATE_ASK_RE.search(text))
+    rate_needs_product = intent == "invoice" and not (state.get("active_sku") or has_no or order_ctx) and bool(RATE_ASK_RE.search(text))
     return {"intent": intent, "risk_level": risk, "needs_order": needs_order, "multi_hop": multi_hop,
             "rate_needs_product": rate_needs_product, "identity_verified": state.get("identity_verified", False)}
 
@@ -278,17 +278,24 @@ def pick_model(state: State) -> str:
 def looks_cut(text: str) -> bool:
     return bool(text) and not text.rstrip().endswith(("。", "！", "？", "…", "）", ")", "]", "”"))
 
+def offline_draft(state: State) -> tuple[str, list[str]]:
+    """无模型或模型异常时的确定性草稿（工具事实 + 够格政策原文）。"""
+    draft, citations = _offline_compose(state)
+    if order := (state.get("order_ctx") or {}):
+        draft = f"订单 {order['order_no']}（{order.get('title', '')}）：" + draft
+    return draft, citations
+
 def compose(state: State) -> dict:
     if llm.available():
         model = pick_model(state)
         for _ in range(2):
             draft = llm.chat(build_compose_messages(state), model=model, temperature=0.0, max_tokens=config.COMPOSE_MAX_TOKENS)
-            if draft and not looks_cut(draft):
+            if not draft:  # 接口异常/空返回立即回落模板，不再白等第二次超时
+                break
+            if not looks_cut(draft):
                 draft = fix_order_no(state, draft)
                 return {"draft_answer": draft, "citations": citation_ids(state, draft), "model_used": model}
-    draft, citations = _offline_compose(state)
-    if order := (state.get("order_ctx") or {}):
-        draft = f"订单 {order['order_no']}（{order.get('title', '')}）：" + draft
+    draft, citations = offline_draft(state)
     return {"draft_answer": draft, "citations": citations, "model_used": "offline-template"}
 
 def _retrieval_agreement(query: str, base_docs: list[dict], extra: str = "") -> float:

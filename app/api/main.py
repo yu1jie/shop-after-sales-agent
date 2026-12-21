@@ -13,7 +13,7 @@ from .. import config, db, llm, session
 from ..graph import nodes, pipeline
 from ..graph.build import run
 
-app = FastAPI(title="Shop After-Sales Agent", version="0.20.1")
+app = FastAPI(title="Shop After-Sales Agent", version="0.20.2")
 _STATIC = Path(__file__).resolve().parents[2] / "static"
 if _STATIC.exists():
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
@@ -101,11 +101,12 @@ async def chat_stream(req: ChatRequest):
                 buf.append(delta)
                 yield _sse({"delta": delta})
             draft = streamed = "".join(buf).strip()
-            if not draft or nodes.looks_cut(draft):  # 空返回或半句截断：模板兜底并用 replace 覆盖
-                draft = (await asyncio.to_thread(nodes.compose, state)).get("draft_answer", "")
+            if not draft or nodes.looks_cut(draft):  # 超时/空返回/半句截断：直接走离线模板兜底，不重复调已失败的 LLM
+                draft, _ = await asyncio.to_thread(nodes.offline_draft, state)
                 model_used = "offline-fallback"
         else:
-            draft = streamed = (await asyncio.to_thread(nodes.compose, state)).get("draft_answer", "")
+            draft, _ = await asyncio.to_thread(nodes.offline_draft, state)
+            streamed = draft
             model_used = "offline-template"
             for ch in draft:
                 first_ms = ms() if first_ms is None else first_ms

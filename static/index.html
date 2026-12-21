@@ -129,9 +129,9 @@ async function send() {
           acc += evt.delta; bodyNode.textContent = acc; msgs.scrollTop = msgs.scrollHeight;
         }
         if (evt.event === 'replace') {
-          acc = evt.answer; bubble.classList.add('handoff'); bubble.innerHTML = '';
-          bodyNode = document.createTextNode(evt.answer);
-          bubble.append(mkBadge('低置信 · 已转人工', 'block'), bodyNode);
+          acc = evt.answer; bubble.innerHTML = ''; bodyNode = document.createTextNode(evt.answer);
+          if (evt.gate === 'pass') { bubble.classList.remove('handoff'); bubble.appendChild(bodyNode); }
+          else { bubble.classList.add('handoff'); bubble.append(mkBadge('低置信 · 已转人工', 'block'), bodyNode); }
         }
         if (evt.meta) renderMeta(evt.meta, firstDelta);
       }
