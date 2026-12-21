@@ -9,7 +9,6 @@ from pydantic import BaseModel, ValidationError
 from .. import config, db, schemas
 from ..retrieval.pipeline import hybrid_search, rerank
 
-TODAY = dt.date.today()
 CATEGORY_CN = {"food": "食品", "shoes": "鞋靴", "apparel": "服饰", "appliance": "小家电", "digital": "数码", "other": "其他"}
 
 class ToolSpec(NamedTuple):
@@ -19,7 +18,7 @@ class ToolSpec(NamedTuple):
     func: Callable[[BaseModel], dict]
 
 def _days_since(iso: str | None) -> int | None:
-    return (TODAY - dt.date.fromisoformat(iso)).days if iso else None
+    return (dt.date.today() - dt.date.fromisoformat(iso)).days if iso else None
 
 def _kb_search(args: schemas.KBSearchArgs) -> dict:
     docs = hybrid_search(args.query, top_k=max(args.top_k * 3, 10))
@@ -72,9 +71,10 @@ def _check_return_eligibility(args: schemas.CheckReturnEligibilityArgs) -> dict:
             "conditions": rule["conditions"], "explain": f"签收 {days} 天，在 {rule['window_days']} 天窗口内，运费由 {rule['shipping_payer']} 承担"}
 
 def _new_ticket(order_no, issue_type: str, summary: str, priority: str) -> str:
-    tid = f"T{dt.date.today():%Y%m%d}{int(db.one('SELECT COUNT(*) AS c FROM tickets')['c']) + 1:04d}"
+    today = dt.date.today()
+    tid = f"T{today:%Y%m%d}{int(db.one('SELECT COUNT(*) AS c FROM tickets')['c']) + 1:04d}"
     db.execute("INSERT INTO tickets (ticket_id, order_no, issue_type, summary, priority, status, created_at) VALUES (?, ?, ?, ?, ?, 'open', ?)",
-               (tid, order_no, issue_type, summary, priority, TODAY.isoformat()))
+               (tid, order_no, issue_type, summary, priority, today.isoformat()))
     return tid
 
 def _create_ticket(args: schemas.CreateTicketArgs) -> dict:

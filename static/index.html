@@ -19,7 +19,7 @@
   .msg.user{align-self:flex-end;background:#eef2f7;border:1px solid #e2e8f0}
   .msg.bot{align-self:flex-start;background:var(--panel);border:1px solid var(--line);box-shadow:0 1px 2px rgba(16,24,40,.04)}
   .msg.bot.handoff{border-color:#f3d9c6;background:#fffaf5}
-  .badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:6px;margin-bottom:6px;letter-spacing:.2px}
+  .badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:6px;margin-bottom:6px;letter-spacing:.2px}.msg .badge{display:table}
   .badge.pass{background:var(--accent-soft);color:var(--accent)}.badge.block{background:#fdeceb;color:var(--danger)}.badge.low{background:#fdf3e7;color:var(--warn)}
   .composer{margin-top:14px;border-top:1px solid var(--line);padding-top:14px}
   .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
@@ -99,7 +99,7 @@ async function send() {
   if (!text || sendBtn.disabled) return;
   input.value = ''; input.style.height = 'auto'; addMsg('user', text); sendBtn.disabled = true;
   const bubble = addMsg('bot', ''); bubble.innerHTML = '<span style="color:#6b7480">检索与判断中…</span>';
-  let acc = '', firstDelta = null, t0 = performance.now();
+  let acc = '', badge = null, bodyNode = null, firstDelta = null, t0 = performance.now();
   try {
     const resp = await fetch('/chat/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: text, session_id: sessionId }) });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -118,16 +118,20 @@ async function send() {
         let evt; try { evt = JSON.parse(raw); } catch { continue; }
         if (evt.event === 'start') {
           bubble.innerHTML = '';
-          if (evt.route === 'handoff') { bubble.classList.add('handoff'); bubble.appendChild(mkBadge('直接转人工', 'block')); }
+          if (evt.route === 'handoff') { bubble.classList.add('handoff'); badge = mkBadge('直接转人工', 'block'); }
+          else if (evt.route === 'clarify') { badge = mkBadge('快捷答复', 'low'); }
+          if (badge) bubble.appendChild(badge);
+          bodyNode = document.createTextNode(''); bubble.appendChild(bodyNode);
         }
         if (evt.delta !== undefined) {
           if (firstDelta === null) firstDelta = performance.now() - t0;
-          if (!acc) bubble.innerHTML = '';
-          acc += evt.delta; bubble.textContent = acc; msgs.scrollTop = msgs.scrollHeight;
+          if (!bodyNode) { bubble.innerHTML = ''; bodyNode = document.createTextNode(''); bubble.appendChild(bodyNode); }
+          acc += evt.delta; bodyNode.textContent = acc; msgs.scrollTop = msgs.scrollHeight;
         }
         if (evt.event === 'replace') {
           acc = evt.answer; bubble.classList.add('handoff'); bubble.innerHTML = '';
-          bubble.append(mkBadge('低置信 · 已转人工', 'block'), document.createTextNode(evt.answer));
+          bodyNode = document.createTextNode(evt.answer);
+          bubble.append(mkBadge('低置信 · 已转人工', 'block'), bodyNode);
         }
         if (evt.meta) renderMeta(evt.meta, firstDelta);
       }

@@ -13,7 +13,7 @@ from .. import config, db, llm, session
 from ..graph import nodes, pipeline
 from ..graph.build import run
 
-app = FastAPI(title="Shop After-Sales Agent", version="0.1.0")
+app = FastAPI(title="Shop After-Sales Agent", version="0.19.0")
 _STATIC = Path(__file__).resolve().parents[2] / "static"
 if _STATIC.exists():
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
