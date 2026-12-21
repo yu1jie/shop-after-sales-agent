@@ -31,7 +31,8 @@ def index():
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=500)
-    session_id: str = "default"
+    # 不传就不存会话（单轮无状态）：避免多个匿名调用方共用 "default" 互相串台
+    session_id: str = ""
     user_id: str = "anonymous"
 
 class ReviewEdit(BaseModel):
