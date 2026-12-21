@@ -234,6 +234,7 @@ SKU 能到 1.000 是因为走了**精确直达**（不靠 BM25 分词）。v0.8 
 | v0.16 | **多轮边界补齐**：省略追问按「没提新单就继承已验证订单」接上；投诉/拦截的上一轮不再拼回；`order_ctx` 视同订单上下文（退换升级、专票按 SKU）；「帮我查订单」先要订单号；答案里订单号兜底改回已核验订单号；空资料占位不诱导补客套话 | 20 条多轮边界 + 6 条单轮回归全过；查单错号 1/8→**0/8**；200 条离线指标逐位不变；专票 18/18 |
 | v0.17 | **并发隔离测试**：6 人并发多轮 / 补槽位 / 流式 / 混合写入 | 无串台，83 请求全 200 无锁库；修不传 `session_id` 共用 `"default"` 会话的串台 |
 | v0.18 | **会话 24h TTL**：`load()` 过滤超过 24 小时的会话行 + 节流清理过期行（`SESSION_TTL_HOURS` 可配） | 超 24h 旧订单记忆失效并清理；24h 内多轮正常；并发回归 18/18；离线指标不变 |
+| v0.18.1 | **第二轮全仓精简**：抽取跨模块复用（`hit_dict` / `_new_ticket` / `_client` / `load_items` / `reviewAct`），去冗余分支与变量 | Python 3376→**2208 行（-34.6%）**，含前端 3741→**2401 行（-35.8%）**，行为零变化 |
 
 v0.5 的误拒率从 0.421 微升到 0.443，**但这不是闸门变差**。按四象限拆开看：
 
@@ -305,22 +306,30 @@ app/
 ├── config.py             # 所有阈值、权重、开关集中在这里
 ├── schemas.py            # 图状态 + 工具入参，枚举唯一来源
 ├── db.py                 # SQLite 访问层（生产换 asyncpg 只改这一层）
+├── session.py            # 多轮会话槽位（SQLite 持久化 + 24h TTL）
 ├── llm.py                # LLM 封装 + 离线兜底
 ├── graph/
-│   ├── nodes.py          # 11 个节点：normalize/guard/classify/.../handoff
+│   ├── nodes.py          # 13 个节点：normalize/recall/guard/classify/.../clarify/handoff
 │   ├── routing.py        # 条件边，所有分流决策集中
 │   ├── pipeline.py       # 流式：前置 → 生成 → 后置三段拆分
 │   └── build.py          # 编译图 + 无 langgraph 时的顺序兜底
 ├── retrieval/
-│   ├── index.py          # BM25 + 词表（向量检索接口预留）
+│   ├── index.py          # BM25 索引 + 单字展开分词
+│   ├── lexicon.py        # 类目词典 + 同义词追加扩展
+│   ├── vector.py         # LSA 向量检索（接口可替换 bge-m3）
+│   ├── reranker.py       # bge-reranker-base int8 ONNX 重排
 │   └── pipeline.py       # RRF 融合 + 重排 + OOV 检测
 ├── tools/registry.py     # 7 个工具，Pydantic 校验 + 超时 + 兜底
 ├── ingestion/chunk.py    # 政策按条款切、商品按 SKU 切、FAQ 成对切
 ├── api/main.py           # FastAPI + SSE + 审核台接口
 └── eval/
     ├── run_eval.py       # 结果指标：Recall@5 / 拒答率 / 转人工率
+    ├── run_invoice_eval.py # 专票 18 条内容评测
     ├── diag.py           # 归因诊断：检索缺失 vs 闸门误杀
-    └── latency.py        # 在线延迟：TTFT 与整段的 P50/P95
+    ├── latency.py        # 在线延迟：TTFT 与整段的 P50/P95
+    └── rerank_llm.py     # LLM 重排上限标定实验
+
+scripts/download_model.py # 下载 bge-reranker-base int8 ONNX 模型
 
 data/raw/                 # 5 份政策文档 + FAQ（可替换成你自己的）
 mock/                     # 数据生成器 + seed.sql + SQLite + golden set 生成器
@@ -358,11 +367,11 @@ docs/implementation-plan.md # 六周施工手册
 
 | 周 | 待补 | 当前状态 |
 |---|---|---|
-| 1 | pgvector 向量检索 + bge-reranker | BM25 已通，接口预留 |
+| 1 | pgvector 向量检索 + bge-reranker | bge-reranker-base ONNX 已接入（v0.9）；LSA 向量接口已通，待换 bge-m3 |
 | 2 | LangGraph 正式编排 + state 快照回放 | 已编译图，未装 langgraph 时自动兜底 |
 | 3 | LLM 驱动的 ReAct（现在是确定性计划） | 7 个工具 + 四道刹车已就绪 |
 | 4 | 逐句 NLI 校验引用、阈值 PR 曲线标定 | 代理指标已实现 |
-| 5 | golden set 扩到 200 条 + RAGAS | 200 条已建，离线基线 Recall@5 **0.586**（v0.5），暴露纯 BM25 瓶颈 |
+| 5 | golden set 扩到 200 条 + RAGAS | 200 条已建，离线基线 Recall@5 **0.993** / 误拒 **0.014**（v0.14 起达标），待补 RAGAS |
 | 6 | locust 压测 + 开源打磨 | 待做 |
 
 ---

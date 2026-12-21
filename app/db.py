@@ -10,9 +10,7 @@ from . import config
 @contextmanager
 def connect():
     if not config.DB_PATH.exists():
-        raise FileNotFoundError(
-            f"{config.DB_PATH} 不存在，请先运行: python mock/gen_seed.py && python mock/load_mock.py"
-        )
+        raise FileNotFoundError(f"{config.DB_PATH} 不存在，请先运行: python mock/gen_seed.py && python mock/load_mock.py")
     conn = sqlite3.connect(str(config.DB_PATH))
     conn.row_factory = sqlite3.Row
     try:
@@ -21,15 +19,14 @@ def connect():
         conn.close()
 
 def rows(sql: str, params: Iterable[Any] = ()) -> list[dict]:
-    with connect() as conn:
-        return [dict(r) for r in conn.execute(sql, tuple(params)).fetchall()]
+    with connect() as c:
+        return [dict(r) for r in c.execute(sql, tuple(params)).fetchall()]
 
 def one(sql: str, params: Iterable[Any] = ()) -> dict | None:
-    result = rows(sql, params)
-    return result[0] if result else None
+    return (rows(sql, params) or [None])[0]
 
 def execute(sql: str, params: Iterable[Any] = ()) -> int:
-    with connect() as conn:
-        cur = conn.execute(sql, tuple(params))
-        conn.commit()
+    with connect() as c:
+        cur = c.execute(sql, tuple(params))
+        c.commit()
         return cur.lastrowid

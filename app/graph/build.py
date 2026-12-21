@@ -2,52 +2,43 @@
 from __future__ import annotations
 
 from typing import Any
-
 from ..schemas import State
 from . import nodes, routing
 from .pipeline import run_until_compose
 
+_NODE_NAMES = ("normalize", "recall", "guard", "classify", "verify_identity", "ask_info",
+               "retrieve", "agent", "compose", "gate", "respond", "handoff")
+_EDGES = (("normalize", "recall"), ("recall", "guard"), ("agent", "compose"), ("compose", "gate"))
+_COND = (
+    ("guard", routing.route_after_guard, ("handoff", "classify")),
+    ("classify", routing.route_after_classify, ("handoff", "verify_identity", "retrieve")),
+    ("verify_identity", routing.route_after_identity, ("retrieve", "ask_info")),
+    ("retrieve", routing.route_after_retrieve, ("agent", "clarify", "compose")),
+    ("gate", routing.route_after_gate, ("respond", "handoff")),
+)
+
 def build_graph():
     from langgraph.graph import END, StateGraph
-
     g = StateGraph(State)
-    for name, fn in (("normalize", nodes.normalize), ("recall", nodes.recall),
-                     ("guard", nodes.guard), ("classify", nodes.classify),
-                     ("verify_identity", nodes.verify_identity),
-                     ("ask_info", nodes.ask_info), ("retrieve", nodes.retrieve),
-                     ("agent", nodes.agent), ("clarify", nodes.clarify_invoice_rate),
-                     ("compose", nodes.compose), ("gate", nodes.gate),
-                     ("respond", nodes.respond), ("handoff", nodes.handoff)):
-        g.add_node(name, fn)
-
+    for n in _NODE_NAMES:
+        g.add_node(n, getattr(nodes, n))
+    g.add_node("clarify", nodes.clarify_invoice_rate)
     g.set_entry_point("normalize")
-    g.add_edge("normalize", "recall")
-    g.add_edge("recall", "guard")
-    g.add_conditional_edges("guard", routing.route_after_guard,
-                            {"handoff": "handoff", "classify": "classify"})
-    g.add_conditional_edges("classify", routing.route_after_classify,
-                            {"handoff": "handoff", "verify_identity": "verify_identity",
-                             "retrieve": "retrieve"})
-    g.add_conditional_edges("verify_identity", routing.route_after_identity,
-                            {"retrieve": "retrieve", "ask_info": "ask_info"})
-    g.add_conditional_edges("retrieve", routing.route_after_retrieve,
-                            {"agent": "agent", "clarify": "clarify", "compose": "compose"})
-    g.add_edge("agent", "compose")
-    g.add_edge("compose", "gate")
-    g.add_conditional_edges("gate", routing.route_after_gate,
-                            {"respond": "respond", "handoff": "handoff"})
-    for terminal in ("clarify", "respond", "ask_info", "handoff"):
-        g.add_edge(terminal, END)
+    for s, d in _EDGES:
+        g.add_edge(s, d)
+    for s, fn, ts in _COND:
+        g.add_conditional_edges(s, fn, {t: t for t in ts})
+    for term in ("clarify", "respond", "ask_info", "handoff"):
+        g.add_edge(term, END)
     return g.compile()
 
 def run_sequential(payload: dict[str, Any]) -> dict:
-    """没装 langgraph 时的等价实现：复用流水线的前置段，只补后置。"""
     state = run_until_compose(payload)
     if state.get("final_answer"):
         return state
-    state.update(nodes.compose(state))
-    state.update(nodes.gate(state))
-    state.update(nodes.respond(state) if state.get("gate_decision") == "pass" else nodes.handoff(state))
+    for fn in (nodes.compose, nodes.gate):
+        state.update(fn(state))
+    state.update((nodes.respond if state.get("gate_decision") == "pass" else nodes.handoff)(state))
     return state
 
 def run(state: dict[str, Any]) -> dict:

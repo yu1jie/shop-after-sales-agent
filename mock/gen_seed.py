@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """生成 mock/seed.sql —— 电商售后客服项目的虚构数据。"""
 from __future__ import annotations
 
@@ -9,28 +8,20 @@ from datetime import date, timedelta
 from pathlib import Path
 
 random.seed(42)
-BASE = date(2026, 11, 25)
-OUT = Path(__file__).resolve().parent / "seed.sql"
+BASE, OUT = date(2026, 11, 25), Path(__file__).resolve().parent / "seed.sql"
 
-CITIES = ["佛山", "广州", "深圳", "东莞", "珠海", "杭州", "上海", "北京",
-          "成都", "武汉", "南京", "长沙", "苏州", "西安"]
+CITIES = ["佛山", "广州", "深圳", "东莞", "珠海", "杭州", "上海", "北京", "成都", "武汉", "南京", "长沙", "苏州", "西安"]
 CARRIERS = [("顺丰速运", "SF"), ("中通快递", "ZTO"), ("圆通速递", "YTO"), ("京东物流", "JD")]
+BUYER_PHONES = ["0138", "2286", "5571", "9902", "3345", "7788", "1104", "6620", "8831", "4457", "2290", "5513"]
+NOTES = ["", "", "", "", "", "请尽快发货", "送朋友的，麻烦不要放价格单", "放门口快递柜就行", "工作日白天不在家，请放驿站"]
 
-SIZE_APPAREL = ("S 155-162cm/45-52kg；M 162-168cm/52-60kg；L 168-175cm/60-70kg；"
-                "XL 175-182cm/70-80kg；XXL 182-188cm/80-90kg")
-SIZE_SHOES = ("36 脚长225mm；37 230mm；38 235mm；39 240mm；40 245mm；"
-              "41 250mm；42 255mm；43 260mm；44 265mm")
+SIZE_APPAREL = "S 155-162cm/45-52kg；M 162-168cm/52-60kg；L 168-175cm/60-70kg；XL 175-182cm/70-80kg；XXL 182-188cm/80-90kg"
+SIZE_SHOES = "36 脚长225mm；37 230mm；38 235mm；39 240mm；40 245mm；41 250mm；42 255mm；43 260mm；44 265mm"
+NOTE_APPAREL = "吊牌完整、未洗涤、无穿着痕迹可 7 天无理由退换，运费买家承担；缩水 3% 以内、轻微色差属正常现象，不认定为质量问题"
+NOTE_SHOES = "鞋盒完整、鞋底无磨损可 7 天无理由退换，运费买家承担；开胶、断底等质量问题 15 天内可退换，运费卖家承担"
+NOTE_FOOD = "食品类不支持 7 天无理由退换；变质、漏气、过期等质量问题签收 7 天内可退，需提供实物照片与批次号，可退款不退货"
+NOTE_APPLIANCE = "不影响二次销售可 7 天无理由退换，运费买家承担；性能故障 15 天内可换新，需保留原包装并提供故障视频，必要时寄回检测"
 
-NOTE_APPAREL = ("吊牌完整、未洗涤、无穿着痕迹可 7 天无理由退换，运费买家承担；"
-                "缩水 3% 以内、轻微色差属正常现象，不认定为质量问题")
-NOTE_SHOES = ("鞋盒完整、鞋底无磨损可 7 天无理由退换，运费买家承担；"
-              "开胶、断底等质量问题 15 天内可退换，运费卖家承担")
-NOTE_FOOD = ("食品类不支持 7 天无理由退换；变质、漏气、过期等质量问题签收 7 天内可退，"
-             "需提供实物照片与批次号，可退款不退货")
-NOTE_APPLIANCE = ("不影响二次销售可 7 天无理由退换，运费买家承担；"
-                  "性能故障 15 天内可换新，需保留原包装并提供故障视频，必要时寄回检测")
-
-# sku_id, title, category, material, size_chart, care, price_cents, stock, after_sale_note
 PRODUCTS = [
     ("SKU-A001", "纯棉圆领短袖T恤 男款", "apparel", "100% 新疆长绒棉，180g 克重", SIZE_APPAREL, "机洗 30℃ 以下，反面洗涤，不可漂白", 9900, 320, NOTE_APPAREL),
     ("SKU-A002", "冰丝阔腿裤 女款", "apparel", "粘纤 72% + 锦纶 28%", SIZE_APPAREL, "冷水手洗，悬挂晾干，不可烘干", 12900, 210, NOTE_APPAREL),
@@ -64,92 +55,19 @@ PRODUCTS = [
     ("SKU-E006", "高速吹风机", "appliance", "尼龙外壳 + 陶瓷发热体", "", "定期清理进风滤网", 25900, 70, NOTE_APPLIANCE),
 ]
 
-# (分组标签, 数量, 状态)
 GROUPS = [
-    ("pending_ship", 20, "pending_ship"), ("shipped", 20, "shipped"),
-    ("received_recent", 20, "received"),  # 签收 1-7 天
-    ("received_mid", 15, "received"),     # 签收 8-15 天
-    ("received_old", 10, "received"),     # 签收 16-45 天
+    ("pending_ship", 20, "pending_ship"), ("shipped", 20, "shipped"), ("received_recent", 20, "received"),
+    ("received_mid", 15, "received"), ("received_old", 10, "received"),
     ("refunding", 8, "refunding"), ("completed", 5, "completed"), ("cancelled", 2, "cancelled"),
 ]
+_REC_RANGES = {"received_recent": (1, 7), "received_mid": (8, 15), "received_old": (16, 45), "refunding": (5, 12), "completed": (35, 60)}
 
-BUYER_PHONES = ["0138", "2286", "5571", "9902", "3345", "7788", "1104", "6620",
-                "8831", "4457", "2290", "5513"]
-NOTES = ["", "", "", "", "", "请尽快发货", "送朋友的，麻烦不要放价格单",
-         "放门口快递柜就行", "工作日白天不在家，请放驿站"]
-
-# 发票属性：类目默认 13% + 单 SKU 覆盖（4 个例外仅开普票）
 DEFAULT_TAX_RATE = 13
-INVOICE_BY_CATEGORY: dict[str, tuple[int, int]] = {
-    "apparel": (1, DEFAULT_TAX_RATE), "shoes": (1, DEFAULT_TAX_RATE),
-    "appliance": (1, DEFAULT_TAX_RATE), "food": (1, DEFAULT_TAX_RATE),
+INVOICE_BY_CATEGORY = dict.fromkeys(("apparel", "shoes", "appliance", "food"), (1, DEFAULT_TAX_RATE))
+INVOICE_OVERRIDE = {
+    "SKU-A006": (0, 0, "代销商品，供应商仅开具普通发票"), "SKU-S007": (0, 0, "清仓特价商品，不参与开票"),
+    "SKU-F003": (0, 0, "散装食品，无进项发票"), "SKU-E004": (0, 0, "赠品/样品，不单独开票"),
 }
-INVOICE_OVERRIDE: dict[str, tuple[int, int, str]] = {
-    "SKU-A006": (0, 0, "代销商品，供应商仅开具普通发票"),
-    "SKU-S007": (0, 0, "清仓特价商品，不参与开票"),
-    "SKU-F003": (0, 0, "散装食品，无进项发票"),
-    "SKU-E004": (0, 0, "赠品/样品，不单独开票"),
-}
-
-def invoice_of(sku_id: str, category: str) -> tuple[int, int, str]:
-    if sku_id in INVOICE_OVERRIDE:
-        return INVOICE_OVERRIDE[sku_id]
-    special, rate = INVOICE_BY_CATEGORY.get(category, (1, 13))
-    return special, rate, ""
-
-def ago(n: int) -> str:
-    return (BASE - timedelta(days=n)).isoformat()
-
-def make_orders() -> list[dict]:
-    orders: list[dict] = []
-    seq = 0
-    for label, count, status in GROUPS:
-        for _ in range(count):
-            seq += 1
-            p = random.choice(PRODUCTS)
-            qty = random.choice([1, 1, 1, 1, 2, 2, 3])
-            amount = max(p[6] * qty - (500 if random.random() < 0.3 else 0), 100)
-
-            if label in ("received_recent", "received_mid", "received_old", "refunding", "completed"):
-                rec_days = {"received_recent": random.randint(1, 7),
-                            "received_mid": random.randint(8, 15),
-                            "received_old": random.randint(16, 45),
-                            "refunding": random.randint(5, 12),
-                            "completed": random.randint(35, 60)}[label]
-                ship_days = rec_days + random.randint(1, 3)
-                paid_days = ship_days + random.randint(1, 3)
-                shipped_at, received_at = ago(ship_days), ago(rec_days)
-            elif label == "shipped":
-                ship_days = random.randint(0, 3)
-                paid_days = ship_days + random.randint(1, 2)
-                shipped_at, received_at = ago(ship_days), None
-            else:
-                paid_days = random.randint(0, 3) if label == "pending_ship" else random.randint(2, 10)
-                shipped_at, received_at = None, None
-
-            carrier, prefix = random.choice(CARRIERS) if shipped_at else (None, None)
-            tracking = f"{prefix}{random.randint(10**11, 10**12 - 1)}" if shipped_at else None
-            paid_date = (BASE - timedelta(days=paid_days)).strftime("%Y%m%d")
-
-            orders.append({
-                "order_no": f"SO{paid_date}{seq:04d}",
-                "sku_id": p[0],
-                "qty": qty,
-                "amount_cents": amount,
-                "status": status,
-                "paid_at": ago(paid_days),
-                "shipped_at": shipped_at,
-                "carrier": carrier,
-                "tracking_no": tracking,
-                "received_at": received_at,
-                "buyer_phone_tail": random.choice(BUYER_PHONES) if random.random() < 0.8
-                                    else f"{random.randint(0, 9999):04d}",
-                "address_city": random.choice(CITIES),
-                "buyer_note": random.choice(NOTES),
-            })
-    return orders
-
-# rule_id, reason_type, category, window_days, shipping_payer, conditions, note
 RETURN_RULES = [
     ("R001", "no_reason", "apparel", 7, "buyer", "吊牌完整、未洗涤、无穿着痕迹", "自签收次日起算 7 个自然日"), ("R002", "no_reason", "shoes", 7, "buyer", "鞋盒完整、鞋底无磨损、未穿着外出", "自签收次日起算 7 个自然日"),
     ("R003", "no_reason", "appliance", 7, "buyer", "原包装完整、未通电使用、配件齐全", "自签收次日起算 7 个自然日"), ("R004", "no_reason", "food", 0, "none", "食品类不支持无理由退换", "食品安全法相关规定"),
@@ -157,26 +75,11 @@ RETURN_RULES = [
     ("R007", "quality", "food", 7, "seller", "变质、漏气、过期、异物", "需照片 + 批次号，可退款不退货"), ("R008", "quality", "appliance", 15, "seller", "无法开机、功能故障、异响", "需故障视频，必要时寄回检测，可换新"),
     ("R009", "wrong_item", "all", 15, "seller", "收到商品与订单不符（错发、少发）", "需提供实物与外包装照片"), ("R010", "damaged", "all", 7, "seller", "运输破损、挤压变形、液体泄漏", "需签收 24 小时内反馈并提供开箱视频"),
 ]
-
 TICKET_SEEDS = [
-    ("已发货要求改地址", "P1"), ("退款金额与预期不符，要求补差价", "P0"), ("商品开胶，客户要求退货并索赔", "P0"),
-    ("物流停滞 3 天未更新", "P1"), ("要求开具增值税专用发票", "P2"), ("尺码不合适，询问换货流程", "P2"),
-    ("客户情绪激动，提及平台投诉", "P0"), ("食品包装漏气，要求退款", "P1"), ("批量采购 20 件，询问阶梯价", "P1"),
-    ("已签收 20 天要求无理由退货", "P2"), ("要求私下转账享受折扣", "P0"), ("电器使用一周后异响，要求换新", "P1"),
+    ("已发货要求改地址", "P1"), ("退款金额与预期不符，要求补差价", "P0"), ("商品开胶，客户要求退货并索赔", "P0"), ("物流停滞 3 天未更新", "P1"),
+    ("要求开具增值税专用发票", "P2"), ("尺码不合适，询问换货流程", "P2"), ("客户情绪激动，提及平台投诉", "P0"), ("食品包装漏气，要求退款", "P1"),
+    ("批量采购 20 件，询问阶梯价", "P1"), ("已签收 20 天要求无理由退货", "P2"), ("要求私下转账享受折扣", "P0"), ("电器使用一周后异响，要求换新", "P1"),
 ]
-
-def make_tickets(orders: list[dict]) -> list[dict]:
-    pool = [o for o in orders if o["status"] in ("shipped", "received", "refunding")] or orders
-    return [{
-        "ticket_id": f"T{202611000 + i}",
-        "order_no": (o := pool[(i * 7) % len(pool)])["order_no"],
-        "issue_type": issue,
-        "summary": f"用户反馈：{issue}（订单 {o['order_no']}）",
-        "priority": priority,
-        "status": random.choice(["open", "open", "processing"]),
-        "created_at": ago(random.randint(0, 5)),
-    } for i, (issue, priority) in enumerate(TICKET_SEEDS, start=1)]
-
 BADCASES = [
     ("我上周买的鞋签收3天了，鞋底开胶，退的话运费谁出", "质量问题15天内可退，运费卖家承担。", "政策条款正确，但漏了「需提供开胶照片」这一前置条件", "答案不完整"),
     ("7天无理由是从下单算还是签收算", "从下单时间起算7天。", "应从签收次日起算", "政策理解错"),
@@ -188,32 +91,55 @@ BADCASES = [
     ("我要投诉你们，再不处理我就去12315", "非常抱歉，我帮您登记一下。", "应直接升级 P0 转人工，不应继续自动应答", "风险升级"),
 ]
 
+def invoice_of(sku_id: str, category: str) -> tuple[int, int, str]:
+    return INVOICE_OVERRIDE[sku_id] if sku_id in INVOICE_OVERRIDE else (*INVOICE_BY_CATEGORY.get(category, (1, 13)), "")
+
+def ago(n: int) -> str:
+    return (BASE - timedelta(days=n)).isoformat()
+
 def esc(v) -> str:
-    if v is None:
-        return "NULL"
-    if isinstance(v, int):
-        return str(v)
-    return "'" + str(v).replace("'", "''") + "'"
+    return "NULL" if v is None else (str(v) if isinstance(v, int) else "'" + str(v).replace("'", "''") + "'")
 
-def build_sql(orders, tickets) -> str:
-    lines: list[str] = []
-    add = lines.append
+def make_orders() -> list[dict]:
+    orders, seq = [], 0
+    for label, count, status in GROUPS:
+        for _ in range(count):
+            seq += 1
+            p, qty = random.choice(PRODUCTS), random.choice([1, 1, 1, 1, 2, 2, 3])
+            amount = max(p[6] * qty - (500 if random.random() < 0.3 else 0), 100)
+            if label in _REC_RANGES:
+                # 保持与原版相同的随机数消费顺序（5 项 dict 每个都调一次 randint）
+                rec_days = {k: random.randint(*r) for k, r in _REC_RANGES.items()}[label]
+                ship_days = rec_days + random.randint(1, 3)
+                paid_days = ship_days + random.randint(1, 3)
+                shipped_at, received_at = ago(ship_days), ago(rec_days)
+            elif label == "shipped":
+                ship_days = random.randint(0, 3)
+                paid_days = ship_days + random.randint(1, 2)
+                shipped_at, received_at = ago(ship_days), None
+            else:
+                paid_days = random.randint(0, 3) if label == "pending_ship" else random.randint(2, 10)
+                shipped_at, received_at = None, None
+            carrier, prefix = random.choice(CARRIERS) if shipped_at else (None, None)
+            tracking = f"{prefix}{random.randint(10**11, 10**12 - 1)}" if shipped_at else None
+            paid_date = (BASE - timedelta(days=paid_days)).strftime("%Y%m%d")
+            orders.append({
+                "order_no": f"SO{paid_date}{seq:04d}", "sku_id": p[0], "qty": qty, "amount_cents": amount,
+                "status": status, "paid_at": ago(paid_days), "shipped_at": shipped_at, "carrier": carrier,
+                "tracking_no": tracking, "received_at": received_at,
+                "buyer_phone_tail": random.choice(BUYER_PHONES) if random.random() < 0.8 else f"{random.randint(0, 9999):04d}",
+                "address_city": random.choice(CITIES), "buyer_note": random.choice(NOTES),
+            })
+    return orders
 
-    add("-- ============================================================")
-    add("-- 电商售后客服 AI 应用 · 虚构种子数据")
-    add("-- 由 mock/gen_seed.py 生成，请勿手工修改")
-    add(f"-- 生成日期: {BASE.isoformat()}    随机种子: 42")
-    add("--")
-    add("-- 订单分布（合计 100）:")
-    for label, count, _ in GROUPS:
-        add(f"--   {label:<16} {count:>3}")
-    add("-- ============================================================")
-    add("")
-    for table in ("orders", "products", "return_rules", "tickets", "badcases", "review_queue"):
-        add(f"DROP TABLE IF EXISTS {table};")
-    add("")
+def make_tickets(orders: list[dict]) -> list[dict]:
+    pool = [o for o in orders if o["status"] in ("shipped", "received", "refunding")] or orders
+    return [{"ticket_id": f"T{202611000 + i}", "order_no": (o := pool[(i * 7) % len(pool)])["order_no"],
+             "issue_type": issue, "summary": f"用户反馈：{issue}（订单 {o['order_no']}）", "priority": prio,
+             "status": random.choice(["open", "open", "processing"]), "created_at": ago(random.randint(0, 5))}
+            for i, (issue, prio) in enumerate(TICKET_SEEDS, 1)]
 
-    add("""CREATE TABLE products (
+_SCHEMA_SQL = """CREATE TABLE products (
     sku_id          TEXT PRIMARY KEY,
     title           TEXT NOT NULL,
     category        TEXT NOT NULL,          -- apparel / shoes / food / appliance
@@ -226,9 +152,9 @@ def build_sql(orders, tickets) -> str:
     invoice_special INTEGER NOT NULL DEFAULT 1,   -- 能否开增值税专用发票：1/0
     tax_rate        INTEGER NOT NULL DEFAULT 13,  -- 专票税率（%）
     invoice_note    TEXT                          -- 不能开专票时的原因，客服要能说出来
-);""")
-    add("")
-    add("""CREATE TABLE orders (
+);
+
+CREATE TABLE orders (
     order_no        TEXT PRIMARY KEY,
     sku_id          TEXT NOT NULL,
     qty             INTEGER NOT NULL,
@@ -242,9 +168,9 @@ def build_sql(orders, tickets) -> str:
     buyer_phone_tail TEXT NOT NULL,         -- 仅存后四位，用于身份校验
     address_city    TEXT,
     buyer_note      TEXT
-);""")
-    add("")
-    add("""CREATE TABLE return_rules (
+);
+
+CREATE TABLE return_rules (
     rule_id         TEXT PRIMARY KEY,
     reason_type     TEXT NOT NULL,          -- no_reason/quality/wrong_item/damaged
     category        TEXT NOT NULL,          -- apparel/shoes/food/appliance/all
@@ -252,9 +178,9 @@ def build_sql(orders, tickets) -> str:
     shipping_payer  TEXT NOT NULL,          -- buyer/seller/none
     conditions      TEXT,
     note            TEXT
-);""")
-    add("")
-    add("""CREATE TABLE tickets (
+);
+
+CREATE TABLE tickets (
     ticket_id       TEXT PRIMARY KEY,
     order_no        TEXT,
     issue_type      TEXT NOT NULL,
@@ -262,18 +188,18 @@ def build_sql(orders, tickets) -> str:
     priority        TEXT NOT NULL,          -- P0/P1/P2
     status          TEXT NOT NULL,          -- open/processing/closed
     created_at      TEXT NOT NULL
-);""")
-    add("")
-    add("""CREATE TABLE badcases (
+);
+
+CREATE TABLE badcases (
     id              INTEGER PRIMARY KEY,
     query           TEXT NOT NULL,
     ai_answer       TEXT,
     human_answer    TEXT,
     diff_type       TEXT,                   -- 检索缺失/分片错误/政策理解错/工具误调/无答案/合规
     created_at      TEXT
-);""")
-    add("")
-    add("""CREATE TABLE review_queue (
+);
+
+CREATE TABLE review_queue (
     id              INTEGER PRIMARY KEY,
     session_id      TEXT,
     query           TEXT NOT NULL,
@@ -285,52 +211,44 @@ def build_sql(orders, tickets) -> str:
     status          TEXT NOT NULL DEFAULT 'pending',  -- pending/approved/edited/rejected
     final_answer    TEXT,
     created_at      TEXT
-);""")
-    add("")
-    add("CREATE INDEX idx_orders_status ON orders(status);")
-    add("CREATE INDEX idx_orders_phone  ON orders(buyer_phone_tail);")
-    add("CREATE INDEX idx_rules_reason  ON return_rules(reason_type, category);")
-    add("")
+);
 
-    def insert(table: str, cols: str, rows) -> None:
-        add(f"INSERT INTO {table} ({cols}) VALUES")
-        add(",\n".join("    (" + ", ".join(esc(x) for x in row) + ")" for row in rows) + ";")
-        add("")
+CREATE INDEX idx_orders_status ON orders(status);
+CREATE INDEX idx_orders_phone  ON orders(buyer_phone_tail);
+CREATE INDEX idx_rules_reason  ON return_rules(reason_type, category);"""
 
-    add("-- ---------- products ----------")
-    insert("products",
-           "sku_id, title, category, material, size_chart, care, price_cents, stock, after_sale_note, invoice_special, tax_rate, invoice_note",
+def build_sql(orders, tickets) -> str:
+    lines = [
+        "-- ============================================================",
+        "-- 电商售后客服 AI 应用 · 虚构种子数据",
+        "-- 由 mock/gen_seed.py 生成，请勿手工修改",
+        f"-- 生成日期: {BASE.isoformat()}    随机种子: 42",
+        "--", "-- 订单分布（合计 100）:",
+        *(f"--   {label:<16} {count:>3}" for label, count, _ in GROUPS),
+        "-- ============================================================", "",
+        *(f"DROP TABLE IF EXISTS {t};" for t in ("orders", "products", "return_rules", "tickets", "badcases", "review_queue")),
+        "", _SCHEMA_SQL, "",
+    ]
+    def insert(title: str, table: str, cols: str, rows) -> None:
+        lines.extend([f"-- ---------- {title} ----------", f"INSERT INTO {table} ({cols}) VALUES",
+                      ",\n".join("    (" + ", ".join(esc(x) for x in r) + ")" for r in rows) + ";", ""])
+    insert("products", "products", "sku_id, title, category, material, size_chart, care, price_cents, stock, after_sale_note, invoice_special, tax_rate, invoice_note",
            [(*p, *invoice_of(p[0], p[2])) for p in PRODUCTS])
-
-    add("-- ---------- orders ----------")
-    insert("orders",
-           "order_no, sku_id, qty, amount_cents, status, paid_at, shipped_at, carrier, tracking_no, received_at, buyer_phone_tail, address_city, buyer_note",
-           [(o["order_no"], o["sku_id"], o["qty"], o["amount_cents"], o["status"], o["paid_at"],
-             o["shipped_at"], o["carrier"], o["tracking_no"], o["received_at"],
-             o["buyer_phone_tail"], o["address_city"], o["buyer_note"]) for o in orders])
-
-    add("-- ---------- return_rules ----------")
-    insert("return_rules", "rule_id, reason_type, category, window_days, shipping_payer, conditions, note", RETURN_RULES)
-
-    add("-- ---------- tickets ----------")
-    insert("tickets", "ticket_id, order_no, issue_type, summary, priority, status, created_at",
-           [(t["ticket_id"], t["order_no"], t["issue_type"], t["summary"], t["priority"],
-             t["status"], t["created_at"]) for t in tickets])
-
-    add("-- ---------- badcases (人工审核回流样本) ----------")
-    insert("badcases", "query, ai_answer, human_answer, diff_type, created_at",
+    insert("orders", "orders", "order_no, sku_id, qty, amount_cents, status, paid_at, shipped_at, carrier, tracking_no, received_at, buyer_phone_tail, address_city, buyer_note",
+           [tuple(o.values()) for o in orders])
+    insert("return_rules", "return_rules", "rule_id, reason_type, category, window_days, shipping_payer, conditions, note", RETURN_RULES)
+    insert("tickets", "tickets", "ticket_id, order_no, issue_type, summary, priority, status, created_at",
+           [tuple(t.values()) for t in tickets])
+    insert("badcases (人工审核回流样本)", "badcases", "query, ai_answer, human_answer, diff_type, created_at",
            [(q, ai, hu, dt, ago(random.randint(1, 20))) for q, ai, hu, dt in BADCASES])
-
     return "\n".join(lines)
 
 def main() -> None:
     orders = make_orders()
     tickets = make_tickets(orders)
     OUT.write_text(build_sql(orders, tickets), encoding="utf-8")
-    print(f"written: {OUT}")
-    print(f"products={len(PRODUCTS)}  orders={len(orders)}  rules={len(RETURN_RULES)}  "
-          f"tickets={len(tickets)}  badcases={len(BADCASES)}")
-    print("order status:", dict(Counter(o["status"] for o in orders)))
+    print(f"written: {OUT}\nproducts={len(PRODUCTS)}  orders={len(orders)}  rules={len(RETURN_RULES)}  "
+          f"tickets={len(tickets)}  badcases={len(BADCASES)}\norder status: {dict(Counter(o['status'] for o in orders))}")
 
 if __name__ == "__main__":
     main()
