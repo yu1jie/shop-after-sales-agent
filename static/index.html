@@ -59,7 +59,7 @@
     <div class="composer">
       <div class="chips" id="chips"></div>
       <div class="row">
-        <textarea id="input" rows="1" placeholder="例如：订单 SO202611210041 签收 3 天了，有质量问题还能退吗？运费谁出？尾号 9902"></textarea>
+        <textarea id="input" rows="1" placeholder="例如：https://shop.example.com/order/SO202611210041 有质量问题还能退吗？运费谁出？"></textarea>
         <button class="primary" id="send">发送</button>
       </div>
     </div>
@@ -84,7 +84,7 @@ fetch('/health').then(r => r.json()).then(h => {
 }).catch(() => { $('#llmState').textContent = '服务未响应'; });
 
 ['7天无理由怎么算时间', '你们支持货到付款吗', '我要投诉，再不处理我就去12315', 'SKU-S001 这双鞋什么材质',
- '订单 SO202611210041 签收 3 天了，有质量问题还能退吗？运费谁出？尾号 9902'].forEach(q =>
+ 'https://shop.example.com/order/SO202611210041 有质量问题还能退吗？运费谁出？'].forEach(q =>
   $('#chips').appendChild(Object.assign(document.createElement('span'), {
     className: 'chip', textContent: q.length > 22 ? q.slice(0, 20) + '…' : q, title: q, onclick: () => { input.value = q; input.focus(); }
   }))

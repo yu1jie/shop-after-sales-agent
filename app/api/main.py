@@ -13,7 +13,7 @@ from .. import config, db, llm, session
 from ..graph import nodes, pipeline
 from ..graph.build import run
 
-app = FastAPI(title="Shop After-Sales Agent", version="0.19.0")
+app = FastAPI(title="Shop After-Sales Agent", version="0.20.0")
 _STATIC = Path(__file__).resolve().parents[2] / "static"
 if _STATIC.exists():
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
@@ -58,7 +58,7 @@ def _remember(r: dict) -> None:
         return
     slots: dict = {}
     if r.get("identity_verified") and (order := r.get("order_ctx")):
-        slots["order"] = {**{k: order.get(k) for k in _ORDER_SLOTS}, "phone_tail": r.get("phone_tail")}
+        slots["order"] = {k: order.get(k) for k in _ORDER_SLOTS}
     elif r.get("pending_slot"):
         slots["ask"] = r["pending_slot"]
     elif r.get("intent") in nodes.NEED_ORDER_INTENTS:

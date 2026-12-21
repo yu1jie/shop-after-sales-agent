@@ -32,7 +32,7 @@ def _kb_search(args: schemas.KBSearchArgs) -> dict:
 def _get_order(args: schemas.GetOrderArgs) -> dict:
     if not (o := db.one("SELECT * FROM orders WHERE order_no = ?", (args.order_no,))):
         return {"found": False, "reason": "order_not_found"}
-    if o["buyer_phone_tail"] != args.phone_tail:
+    if args.phone_tail is not None and o["buyer_phone_tail"] != args.phone_tail:
         return {"found": False, "reason": "identity_mismatch"}
     prod = db.one("SELECT * FROM products WHERE sku_id = ?", (o["sku_id"],))
     return {
@@ -97,7 +97,7 @@ def _get_invoice_info(args: schemas.GetInvoiceInfoArgs) -> dict:
 
 _TOOL_DEFS = (
     ("kb_search", "检索店铺政策、平台规则、商品资料与常见问题。正例：用户问『7天无理由怎么算』『这双鞋什么材质』时调用。反例：用户问『我的订单到哪了』时不要调用，应改用 get_logistics。", schemas.KBSearchArgs, _kb_search),
-    ("get_order", "按订单号 + 手机尾号查订单详情，必须两个参数齐全。正例：用户提供完整订单号与后四位时。反例：用户只有手机号没有订单号时不要调用，先追问订单号。", schemas.GetOrderArgs, _get_order),
+    ("get_order", "按订单号查订单详情：客户发订单链接时可直接按单号查；纯文本手报单号时需配合手机后四位核验。反例：没有订单号时不要调用，先引导发送订单链接。", schemas.GetOrderArgs, _get_order),
     ("get_logistics", "查运单号与承运商。正例：用户问『发到哪了』且已有订单号。反例：订单还没发货时不要调用。", schemas.GetLogisticsArgs, _get_logistics),
     ("check_return_eligibility", "判定某订单是否在退换窗口内，并给出运费承担方。正例：用户说『签收3天开胶了能退吗，运费谁出』。反例：用户只是问政策条款（『几天内可以退』）时不要调用，应改用 kb_search。", schemas.CheckReturnEligibilityArgs, _check_return_eligibility),
     ("get_invoice_info", "按 SKU 查该商品能否开增值税专用发票、税率几个点。正例：用户说『SKU-A001 能开专票吗』『这个能开 17 个点吗』且已知商品。反例：用户只问开票流程（『专票要哪些证件』）时不要调用，应改用 kb_search。", schemas.GetInvoiceInfoArgs, _get_invoice_info),

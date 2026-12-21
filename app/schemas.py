@@ -1,13 +1,12 @@
 """图状态与工具入参（Pydantic 校验）。"""
 from __future__ import annotations
 
-from typing import Literal, TypedDict, get_args
+from typing import Literal, TypedDict
 from pydantic import BaseModel, Field
 
 Intent = Literal["return_policy", "return_eligibility", "logistics", "order_status", "product_attr",
                  "invoice", "promo", "address_change", "refund_dispute", "complaint", "sensitive", "other"]
 RiskLevel = Literal["L0", "L1", "L2", "L3"]
-INTENTS: list[str] = list(get_args(Intent))
 
 _PF = ["policy", "faq"]
 INTENT_DOC_FILTER: dict[str, list[str] | None] = {
@@ -16,17 +15,17 @@ INTENT_DOC_FILTER: dict[str, list[str] | None] = {
     "order_status": ["faq"], "product_attr": ["product", "faq"], "sensitive": None, "other": None,
 }
 
-# LangGraph 只透传 TypedDict 声明过的字段（含 retrieval_extra）
+# LangGraph 只透传 TypedDict 声明过的字段（含 retrieval_extra / from_order_link）
 State = TypedDict("State", {
-    "session_id": str, "user_id": str, "raw_input": str, "normalized": str, "history_summary": str,
-    "turn_count": int, "active_sku": str | None, "intent": str, "risk_level": RiskLevel,
-    "needs_order": bool, "multi_hop": bool, "rate_needs_product": bool, "identity_verified": bool,
-    "identity_failed": bool, "phone_tail": str, "pending_slot": str, "order_ctx": dict | None,
-    "sub_queries": list[str], "retrieved": list[dict], "reranked": list[dict], "retrieval_extra": str,
+    "session_id": str, "user_id": str, "raw_input": str, "normalized": str,
+    "active_sku": str | None, "from_order_link": bool,
+    "intent": str, "risk_level": RiskLevel, "needs_order": bool, "multi_hop": bool,
+    "rate_needs_product": bool, "identity_verified": bool, "identity_failed": bool,
+    "order_not_found": bool, "pending_slot": str, "order_ctx": dict | None,
+    "reranked": list[dict], "retrieval_extra": str,
     "agent_trace": list[dict], "draft_answer": str, "citations": list[str], "confidence": float,
     "confidence_parts": dict, "gate_decision": Literal["pass", "low", "block"],
-    "handoff_reason": str | None, "final_answer": str, "ticket_id": str | None,
-    "latency_ms": int, "token_cost": float, "model_used": str,
+    "handoff_reason": str | None, "final_answer": str, "ticket_id": str | None, "model_used": str,
 }, total=False)
 
 _ORDER_NO = r"^[A-Z]{2}\d{8}\d{4}$"
@@ -38,7 +37,8 @@ class KBSearchArgs(BaseModel):
 
 class GetOrderArgs(BaseModel):
     order_no: str = Field(pattern=_ORDER_NO)
-    phone_tail: str = Field(pattern=r"^\d{4}$")
+    # 订单链接直查可不传尾号；纯文本手报单号时仍传尾号核验
+    phone_tail: str | None = Field(default=None, pattern=r"^\d{4}$")
 
 class GetLogisticsArgs(BaseModel):
     order_no: str = Field(pattern=_ORDER_NO)

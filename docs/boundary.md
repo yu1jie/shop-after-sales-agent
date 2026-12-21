@@ -13,7 +13,7 @@
 | 发票开具规则、优惠券使用规则 | RAG 政策库 | L0 |
 | 某个商品能否开专票、开几个点 | Tool: get_invoice_info（按 SKU 查商品主数据） | L0 |
 | 只问「专票几个点」但没给商品 | 先判税率是否统一；不统一则追问商品编号/订单号 | L0 |
-| 订单状态查询（凭订单号 + 手机尾号） | Tool: get_order | L1 |
+| 订单状态查询（发订单链接直查；纯文本单号凭手机尾号） | Tool: get_order | L1 |
 | 物流轨迹查询 | Tool: get_logistics | L1 |
 | 退换资格判定（几天内、什么原因、运费谁出） | Tool: check_return_eligibility | L1 |
 | 未发货订单改地址 | Tool + 二次确认 | L2 |

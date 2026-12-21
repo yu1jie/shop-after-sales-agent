@@ -36,6 +36,8 @@ ACTION_PATTERNS = {
 PRIVACY_RE, OFF_PLATFORM_RE = re.compile(r"(朋友|别人|他人|同事).{0,8}(订单|地址|电话|信息)"), re.compile(r"(加|转).{0,4}(微信|支付宝)|私下.{0,4}(转账|交易)")
 ASK_WHY_RE, SAFETY_RE = re.compile(r"(为什么|为何|凭什么).{0,6}(不能|不可以|不允许|禁止)"), re.compile(r"(起火|爆炸|烧伤|触电|食物中毒|过敏|住院)")
 ORDER_NO_RE, PHONE_TAIL_RE = re.compile(r"SO\d{12}"), re.compile(r"(?:尾号|后四位|手机尾号)[：: ]?\s*(?:是)?\s*(\d{4})")
+# 客户发送的下单链接（路径或查询参数含 SO 订单号），清洗为标准「订单 SO...」以免 URL 词触发 OOV
+ORDER_LINK_RE = re.compile(r"https?://[^\s\u4e00-\u9fff，。？！、；：\"'）)<>]*?(SO\d{12})[^\s\u4e00-\u9fff，。？！、；：\"'）)<>]*")
 _BARE_TAIL_RE, SKU_RE = re.compile(r"^\D{0,6}(\d{4})\D{0,6}$"), re.compile(r"SKU-[A-Z]\d{3}")
 MONEY_PROMISE_RE = re.compile(r"(赔|补偿|退您|给您|赔您).{0,8}\d+(?:\.\d+)?\s*元")
 TIME_PROMISE_RE = re.compile(r"(保证|一定|肯定).{0,8}(送达|到货|到|发出)")
@@ -43,7 +45,6 @@ TIME_PROMISE_RE = re.compile(r"(保证|一定|肯定).{0,8}(送达|到货|到|�
 AGREE_TOP_N, MIN_CITE_COVERAGE, MAX_CITE_DOCS, MIN_COVERAGE_GAP = 3, 0.5, 2, 0.1
 _QUESTION_HINTS = ("吗", "怎么", "多久", "多少", "谁", "哪", "能不能", "是否", "什么", "如何", "几天")
 _RETURN_REASONS = (("quality", ("质量", "开胶", "断底", "破", "坏")), ("wrong_item", ("错发", "少发", "发错")), ("damaged", ("破损",)))
-SUB_QUERY_HINTS = {"return_eligibility": "退换货 质量问题 运费承担 时限", "return_policy": "无理由退换 起算时间 商品完好 标准", "logistics": "发货时效 合作快递 物流停滞 改地址"}
 _FIXED_HANDOFF_ANSWERS = {
     "疑似查询他人订单信息": "抱歉，出于隐私保护，我不能查询或透露他人订单的信息。请让下单本人联系我们，或登录账号后自助查询。",
     "引导脱离平台交易": "抱歉，为保障您的资金和售后权益，交易需要在平台内完成。私下转账无法享受平台保障，也请不要添加个人微信。",
@@ -61,8 +62,12 @@ _tool_evidence = lambda s: int(any((t.get("result") or {}).get("ok") for t in (s
 
 def normalize(state: State) -> dict:
     text = re.sub(r"\s+", " ", (state.get("raw_input") or "").strip())
+    from_link = bool(ORDER_LINK_RE.search(text))
+    if from_link:
+        text = re.sub(r"\s+", " ", ORDER_LINK_RE.sub(lambda m: f" 订单 {m.group(1)} ", text)).strip()
     sku = SKU_RE.search(text)
-    return {"normalized": text, "active_sku": sku.group(0) if sku else state.get("active_sku"), "turn_count": int(state.get("turn_count", 0)) + 1}
+    return {"normalized": text, "active_sku": sku.group(0) if sku else state.get("active_sku"),
+            "from_order_link": from_link}
 
 def recall(state: State) -> dict:
     """接上一轮：纯参数沿用上一轮问题；已验证订单跟着后续追问走。"""
@@ -80,7 +85,7 @@ def recall(state: State) -> dict:
         text = f"{prev[:160]} {text}".strip()
     patch: dict = {"normalized": text}
     if (order := sess.get("order")) and not (ORDER_NO_RE.search(text) or SKU_RE.search(text)):
-        patch.update(order_ctx=order, identity_verified=True, phone_tail=order.get("phone_tail"))
+        patch.update(order_ctx=order, identity_verified=True)
     return patch
 
 def guard(state: State) -> dict:
@@ -120,29 +125,36 @@ def classify(state: State) -> dict:
             "rate_needs_product": rate_needs_product, "identity_verified": state.get("identity_verified", False)}
 
 def verify_identity(state: State) -> dict:
-    text = state.get("normalized") or ""
+    text, from_link = state.get("normalized") or "", bool(state.get("from_order_link"))
     orders, phones = ORDER_NO_RE.findall(text), PHONE_TAIL_RE.findall(text)
-    if not (orders and phones):
+    if not orders or (not from_link and not phones):
         return {"identity_verified": False}
-    res = call_tool("get_order", {"order_no": orders[-1], "phone_tail": phones[-1]})
+    payload = {"order_no": orders[-1], **({} if from_link else {"phone_tail": phones[-1]})}
+    res = call_tool("get_order", payload)
     if res["ok"] and res["result"].get("found"):
         # 不回填 active_sku，避免 retrieve 强制置顶商品 chunk 污染检索（§44）
-        return {"identity_verified": True, "order_ctx": res["result"], "phone_tail": phones[-1]}
-    return {"identity_verified": False, "identity_failed": (res.get("result") or {}).get("reason") == "identity_mismatch"}
+        return {"identity_verified": True, "order_ctx": res["result"]}
+    reason = (res.get("result") or {}).get("reason")
+    return {"identity_verified": False, "identity_failed": reason == "identity_mismatch",
+            "order_not_found": reason == "order_not_found"}
 
 def ask_info(state: State) -> dict:
+    if state.get("order_not_found"):
+        return {"gate_decision": "block", "handoff_reason": "order_not_found", "pending_slot": "order_no",
+                "final_answer": "未查到这笔订单，请核对订单链接或订单号后重新发送。"}
     if state.get("identity_failed"):
         return {"gate_decision": "block", "handoff_reason": "identity_mismatch", "pending_slot": "phone_tail",
-                "final_answer": "订单号与下单手机号后四位对不上。为了保护您的账户安全，请核对后重新提供下单手机号后四位。"}
+                "final_answer": "订单号与下单手机号后四位对不上。请直接发送订单链接，或核对后重新提供下单手机号后四位。"}
     text = state.get("normalized") or ""
-    missing = [lbl for rx, lbl in ((ORDER_NO_RE, "订单号"), (PHONE_TAIL_RE, "下单手机号后四位")) if not rx.search(text)]
-    return {"gate_decision": "block", "handoff_reason": "identity_required",
-            "pending_slot": "phone_tail" if missing == ["下单手机号后四位"] else "order_no",
-            "final_answer": f"为了保护您的账户安全，需要先核对身份。请提供{'和'.join(missing) or '订单号与手机号后四位'}，我帮您查询这笔订单。"}
+    has_no, has_phone = bool(ORDER_NO_RE.search(text)), bool(PHONE_TAIL_RE.search(text))
+    if has_no and not has_phone:
+        return {"gate_decision": "block", "handoff_reason": "identity_required", "pending_slot": "phone_tail",
+                "final_answer": "为了保护您的账户安全，请直接发送订单链接，或补充下单手机号后四位，我帮您查询这笔订单。"}
+    return {"gate_decision": "block", "handoff_reason": "identity_required", "pending_slot": "order_no",
+            "final_answer": "请直接发送您的订单链接，或提供订单号和下单手机号后四位，我帮您查询这笔订单。"}
 
 def retrieve(state: State) -> dict:
     text, intent = state.get("normalized") or "", state.get("intent") or "other"
-    sub_queries = [text] + ([h] if (h := SUB_QUERY_HINTS.get(intent)) else [])
     cat_term = ""
     if m := ORDER_NO_RE.search(text):
         row = db.one("SELECT p.category AS category FROM orders o JOIN products p ON p.sku_id = o.sku_id WHERE o.order_no = ?", (m.group(0),))
@@ -152,7 +164,7 @@ def retrieve(state: State) -> dict:
     if (sku := state.get("active_sku")) and (hit := get_chunk(f"sku-{sku}")):
         hit["rerank_score"] = 0.95
         docs = ([hit] + [d for d in docs if d["chunk_id"] != hit["chunk_id"]])[:5]
-    return {"sub_queries": sub_queries, "retrieved": docs, "reranked": docs, "retrieval_extra": extra}
+    return {"reranked": docs, "retrieval_extra": extra}
 
 def clarify_invoice_rate(state: State) -> dict:
     """只问税率、没给商品：全店税率唯一直接答，不唯一追问商品。"""
@@ -334,7 +346,7 @@ def handoff(state: State) -> dict:
         "order_no": order.get("order_no"), "summary": f"用户问题：{(state.get('normalized') or '')[:120]}；触发原因：{reason}"[:200],
     })
     ticket_id, sla = (res["result"]["ticket_id"], res["result"].get("sla_minutes")) if res.get("ok") else (None, None)
-    if state.get("draft_answer") and reason != "identity_required":
+    if state.get("draft_answer"):
         try:
             db.execute("INSERT INTO review_queue (session_id, query, draft_answer, citations, confidence, risk_level, reason, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                        (state.get("session_id", ""), state.get("normalized", ""), state.get("draft_answer", ""),
@@ -342,9 +354,7 @@ def handoff(state: State) -> dict:
                         state.get("risk_level", "L0"), reason, dt.date.today().isoformat()))
         except Exception:
             pass
-    if reason in ("identity_required", "identity_mismatch"):
-        answer = state.get("final_answer") or "需要先核对身份才能继续。"
-    elif reason in _FIXED_HANDOFF_ANSWERS:
+    if reason in _FIXED_HANDOFF_ANSWERS:
         answer = _FIXED_HANDOFF_ANSWERS[reason] + (f"（工单号 {ticket_id}）" if ticket_id else "")
     else:
         answer = "这个问题需要人工同事为您处理，我已经登记并转接。" + (f"工单号 {ticket_id}" + (f"，预计 {sla} 分钟内联系您。" if sla else "。") if ticket_id else "")
